@@ -3,8 +3,19 @@ import {
   parseExpenseWithGemini,
   answerFinanceQuery,
   isQueryIntent,
+  isReminderQuery,
 } from "@/lib/gemini";
-import { appendRow, deleteRow, readAll, monthSerial } from "@/lib/sheets";
+import {
+  appendRow,
+  deleteRow,
+  readAll,
+  monthSerial,
+  readReminders,
+  payReminder,
+  unpayReminder,
+  serialDate,
+  Reminder,
+} from "@/lib/sheets";
 import { DONE, MONTHS } from "@/lib/categories";
 
 const money = (v: number) =>
@@ -163,16 +174,29 @@ export async function POST(req: Request) {
       }
 
       if (data.startsWith("undo_")) {
-        const rowNum = Number(data.replace("undo_", ""));
-        if (rowNum && rowNum > 0) {
-          await deleteRow(rowNum);
+        const parts = data.replace("undo_", "").split("_");
+        const sheetRow = Number(parts[0]);
+        const remRow = parts[1] ? Number(parts[1]) : null;
+
+        if (sheetRow && sheetRow > 0) {
+          await deleteRow(sheetRow);
+          if (remRow && remRow > 0) {
+            try {
+              await unpayReminder(remRow);
+            } catch (e) {
+              console.error("Error restaurando recordatorio:", e);
+            }
+          }
           await answerCallbackQuery(token, cb.id, "Registro eliminado");
           if (cbChatId && cbMsgId) {
+            const extraMsg = remRow
+              ? `\n🔔 <i>El recordatorio fue restaurado a estado Pendiente.</i>`
+              : "";
             await editTelegramMessage(
               token,
               cbChatId,
               cbMsgId,
-              `🗑️ <b>Registro #${rowNum} eliminado correctamente de Google Sheets.</b>`
+              `🗑️ <b>Registro #${sheetRow} eliminado correctamente de Google Sheets.</b>${extraMsg}`
             );
           }
         }
@@ -210,13 +234,15 @@ export async function POST(req: Request) {
         `<b>¿Qué puedes hacer?</b>\n` +
         `• <b>Registrar gastos o ingresos:</b> Escribe o manda una nota de voz 🎙️:\n` +
         `  <i>«Gasté 15.000 en panadería con TC»</i>\n` +
-        `  <i>«Pagué 50.000 de gasolina en efectivo»</i>\n` +
+        `  <i>«Pagué el recibo de la luz 120.000»</i> (liquida automáticamente el recordatorio)\n` +
         `  <i>«Me consignaron 2.500.000 de sueldo»</i>\n` +
         `• <b>Fotos de recibos o facturas 📸:</b> Tómale una foto a un recibo o tirilla de pago y la IA extraerá el total y concepto automáticamente.\n` +
         `• <b>Consultas de balance y gastos 🔍:</b>\n` +
         `  <i>«¿Cuánto he gastado este mes?»</i>\n` +
         `  <i>«¿Cuánto llevo en mercado en noviembre?»</i>\n` +
         `  <i>«¿Cómo voy este mes?»</i>\n` +
+        `• <b>Recordatorios y recibos pendientes 📋:</b>\n` +
+        `  Escribe <code>/recordatorios</code> o pregunta <i>«¿Qué recibos me faltan por pagar?»</i>\n` +
         `• <b>Deshacer y borrar 🗑️:</b>\n` +
         `  Usa el botón <b>[Deshacer]</b> debajo de cada registro, o escribe <code>/deshacer</code> o <code>/borrar [fila]</code>.`;
       await sendTelegram(token, chatId, welcome);
@@ -268,7 +294,81 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // 2.5. Consultas de finanzas en lenguaje natural (¿Cuánto he gastado?, /resumen, etc.)
+    // 2.5. Consultas de recordatorios / recibos pendientes (/recordatorios, ¿Qué recibos me faltan?)
+    if (message.text && isReminderQuery(message.text)) {
+      sendChatAction(token, chatId, "typing");
+      const reminders = await readReminders();
+      const now = new Date();
+      const currentMonthIdx = now.getMonth();
+      const currentYear = now.getFullYear();
+
+      // Detectar si el usuario preguntó por un mes en particular (ej: diciembre)
+      const tLower = message.text.toLowerCase();
+      let targetMonthIdx = currentMonthIdx;
+      let targetYear = currentYear;
+      for (let i = 0; i < MONTHS.length; i++) {
+        if (tLower.includes(MONTHS[i])) {
+          targetMonthIdx = i;
+          break;
+        }
+      }
+      if (tLower.includes("próximo mes") || tLower.includes("proximo mes")) {
+        targetMonthIdx = (currentMonthIdx + 1) % 12;
+        if (targetMonthIdx === 0) targetYear++;
+      }
+
+      const pending = reminders.filter((r) => {
+        if (r.estado.trim().toLowerCase() === "pagado") return false;
+        const d = serialDate(r.mes);
+        return d.getUTCMonth() === targetMonthIdx && d.getUTCFullYear() === targetYear;
+      });
+
+      const monthName = MONTHS[targetMonthIdx];
+      if (pending.length === 0) {
+        await sendTelegram(
+          token,
+          chatId,
+          `🎉 <b>¡No tienes recordatorios pendientes para ${escapeHtml(monthName)} ${targetYear}!</b>\nTodos los recibos o pagos programados están al día.`
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const iconForDesc = (desc: string) => {
+        const d = desc.toLowerCase();
+        if (d.includes("luz")) return "💡";
+        if (d.includes("agua")) return "💧";
+        if (d.includes("gas")) return "🔥";
+        if (d.includes("movistar") || d.includes("internet")) return "📶";
+        if (d.includes("claro") || d.includes("celular")) return "📱";
+        if (d.includes("arriendo")) return "🏠";
+        if (d.includes("crédito") || d.includes("credito") || d.includes("deuda")) return "🏦";
+        if (d.includes("tarjeta")) return "💳";
+        return "📌";
+      };
+
+      let totalEst = 0;
+      const itemsList = pending
+        .map((p) => {
+          const est = Math.abs(p.estimado);
+          totalEst += est;
+          const icon = iconForDesc(p.desc);
+          return `• ${icon} <b>${escapeHtml(p.desc)}:</b> Est. ${escapeHtml(money(est))}${
+            p.detalle && p.detalle !== p.desc ? ` <i>(${escapeHtml(p.detalle)})</i>` : ""
+          }`;
+        })
+        .join("\n");
+
+      const responseText =
+        `📋 <b>Recordatorios pendientes para ${escapeHtml(monthName)} ${targetYear}:</b>\n\n` +
+        `${itemsList}\n\n` +
+        `💰 <b>Total estimado pendiente:</b> ${escapeHtml(money(totalEst))}\n\n` +
+        `<i>💡 Para pagarlo, solo escribe: «Pagué ${escapeHtml(pending[0].desc)} con TC» y quedará liquidado automáticamente.</i>`;
+
+      await sendTelegram(token, chatId, responseText);
+      return NextResponse.json({ ok: true });
+    }
+
+    // 2.6. Consultas de finanzas en lenguaje natural (¿Cuánto he gastado?, /resumen, etc.)
     if (message.text && isQueryIntent(message.text)) {
       sendChatAction(token, chatId, "typing");
       const { rows } = await readAll();
@@ -331,37 +431,97 @@ export async function POST(req: Request) {
         ? -Math.abs(parsedResult.amount)
         : Math.abs(parsedResult.amount);
 
-    // Layout: [Año, Mes, Concepto, Sub, Desc, Detalles, Valor, Estado, Saldo, Medio]
-    const cells = [
-      parsedResult.year,
-      mSerial,
-      parsedResult.concept,
-      "",
-      parsedResult.desc,
-      parsedResult.detail,
-      val,
-      DONE,
-      "",
-      parsedResult.method,
-    ];
+    // Revisar si coincide con un recordatorio pendiente del mismo período
+    let rowNumber: number;
+    let linkedReminder: Reminder | null = null;
 
-    const rowNumber = await appendRow(cells);
+    try {
+      const reminders = await readReminders();
+      const targetMonthIdx = monthIdx >= 0 ? monthIdx : new Date().getMonth();
+      const targetYear = parsedResult.year;
+
+      const norm = (s: string) =>
+        s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+
+      const userText = ((message.text || "") + " " + (parsedResult.detail || "") + " " + (parsedResult.desc || "")).toLowerCase();
+      const userNorm = norm(userText);
+
+      // Buscar si algún recordatorio pendiente hace match en descripción o detalle
+      const match = reminders.find((r) => {
+        if (r.estado.trim().toLowerCase() === "pagado") return false;
+        const d = serialDate(r.mes);
+        if (d.getUTCMonth() !== targetMonthIdx || d.getUTCFullYear() !== targetYear) {
+          return false;
+        }
+
+        const rDesc = norm(r.desc);
+        const rDet = norm(r.detalle);
+
+        // Palabras clave o coincidencia directa
+        const keywords = [rDesc, rDet].filter((k) => k.length > 2);
+        return keywords.some((k) => userNorm.includes(k) || (k.includes("luz") && userNorm.includes("luz")) || (k.includes("gas") && userNorm.includes("gas")) || (k.includes("agua") && userNorm.includes("agua")));
+      });
+
+      if (match) {
+        // Liquidar a través de payReminder para sincronizar 'Recordatorios' y '2026'
+        rowNumber = await payReminder(match.row, parsedResult.amount, parsedResult.method);
+        linkedReminder = match;
+      } else {
+        // Layout: [Año, Mes, Concepto, Sub, Desc, Detalles, Valor, Estado, Saldo, Medio]
+        const cells = [
+          parsedResult.year,
+          mSerial,
+          parsedResult.concept,
+          "",
+          parsedResult.desc,
+          parsedResult.detail,
+          val,
+          DONE,
+          "",
+          parsedResult.method,
+        ];
+        rowNumber = await appendRow(cells);
+      }
+    } catch (e) {
+      console.warn("Fallo vinculando recordatorio, guardando directamente:", e);
+      const cells = [
+        parsedResult.year,
+        mSerial,
+        parsedResult.concept,
+        "",
+        parsedResult.desc,
+        parsedResult.detail,
+        val,
+        DONE,
+        "",
+        parsedResult.method,
+      ];
+      rowNumber = await appendRow(cells);
+    }
+
+    const linkedNote = linkedReminder
+      ? `\n🔔 <i>¡Recordatorio de «${escapeHtml(linkedReminder.desc)}» marcado como Pagado!</i>`
+      : "";
 
     const reply =
-      `✅ <b>Registro guardado en Finanzas</b>\n\n` +
+      `✅ <b>Registro guardado en Finanzas</b>${linkedNote}\n\n` +
       `💵 <b>Valor:</b> ${escapeHtml(money(parsedResult.amount))}\n` +
-      `🏷️ <b>Concepto:</b> ${escapeHtml(parsedResult.desc)}\n` +
-      `📝 <b>Detalles:</b> ${escapeHtml(parsedResult.detail)}\n` +
+      `🏷️ <b>Concepto:</b> ${escapeHtml(linkedReminder ? linkedReminder.desc : parsedResult.desc)}\n` +
+      `📝 <b>Detalles:</b> ${escapeHtml(linkedReminder ? linkedReminder.detalle : parsedResult.detail)}\n` +
       `💳 <b>Medio:</b> ${escapeHtml(parsedResult.method)}\n` +
       `📅 <b>Período:</b> ${escapeHtml(parsedResult.month)} ${parsedResult.year}\n` +
       `📌 <b>Fila en Sheets:</b> #${rowNumber}`;
+
+    const callbackData = linkedReminder
+      ? `undo_${rowNumber}_${linkedReminder.row}`
+      : `undo_${rowNumber}`;
 
     const replyMarkup = {
       inline_keyboard: [
         [
           {
             text: "🗑️ Deshacer registro",
-            callback_data: `undo_${rowNumber}`,
+            callback_data: callbackData,
           },
         ],
       ],

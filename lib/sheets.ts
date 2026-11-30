@@ -38,7 +38,7 @@ const EPOCH = 25569; // días entre 1899-12-30 y 1970-01-01
 /** Serial de Sheets para el día 2 del mes (convención de control de la hoja). */
 export const monthSerial = (year: number, monthIdx: number) =>
   Date.UTC(year, monthIdx, 2) / 86400000 + EPOCH;
-const serialDate = (s: number) => new Date((s - EPOCH) * 86400000);
+export const serialDate = (s: number) => new Date((s - EPOCH) * 86400000);
 
 // ---------------- Parametros ----------------
 export async function readParams() {
@@ -182,4 +182,15 @@ export async function payReminder(row: number, paid: number, method: string) {
     requestBody: { values: [[paid, "Pagado"]] },
   });
   return sheetRow;
+}
+
+/** Desmarca un recordatorio pagado y lo vuelve a dejar en Pendiente. */
+export async function unpayReminder(row: number) {
+  if (row <= REM_HEADER_ROW) throw new Error("Fila inválida");
+  await getSheets().spreadsheets.values.update({
+    spreadsheetId: SHEET_ID,
+    range: `'${REMINDERS}'!J${row}:K${row}`,
+    valueInputOption: "USER_ENTERED",
+    requestBody: { values: [["", "Pendiente"]] },
+  });
 }

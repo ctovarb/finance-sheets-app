@@ -35,6 +35,32 @@ async function getParamsWithCache() {
   }
 }
 
+export function isReminderQuery(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  if (
+    t.startsWith("/recordatorios") ||
+    t.startsWith("/recibos") ||
+    t.startsWith("/pendientes")
+  ) {
+    return true;
+  }
+  return (
+    t.includes("recordatorio") ||
+    t.includes("recibos pendientes") ||
+    t.includes("recibo pendiente") ||
+    t.includes("falta por pagar") ||
+    t.includes("falta pagar") ||
+    t.includes("pendiente por pagar") ||
+    t.includes("pendientes de pagar") ||
+    t.includes("pendientes por pagar") ||
+    t.includes("qué debo") ||
+    t.includes("que debo") ||
+    t.includes("cuentas pendientes") ||
+    t.includes("facturas pendientes") ||
+    t.includes("factura pendiente")
+  );
+}
+
 export function isQueryIntent(text: string): boolean {
   const t = text.trim().toLowerCase();
   if (t.startsWith("¿") || t.startsWith("?")) return true;
