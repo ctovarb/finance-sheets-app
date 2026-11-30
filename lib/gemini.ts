@@ -198,6 +198,69 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
   };
 }
 
+export function computeFinanceStats(rowsData: Array<{ row: number; values: (string | number)[] }>) {
+  const stats: Record<
+    string,
+    {
+      ingresos: number;
+      gastosTotal: number;
+      gastosSinPagoTC: number;
+      pagoTC: number;
+      balanceNeto: number;
+      categorias: Record<string, number>;
+      mayoresGastos: Array<{ desc: string; detail: string; valor: number; medio: string }>;
+    }
+  > = {};
+
+  rowsData.forEach((r) => {
+    const [, mSerial, concept, , desc, detail, val, , , method] = r.values;
+    if (typeof mSerial === "number" && typeof val === "number") {
+      const d = new Date((mSerial - 25569) * 86400000);
+      const m = MONTHS[d.getUTCMonth()];
+      const y = d.getUTCFullYear();
+      const key = `${m} ${y}`;
+      if (!stats[key]) {
+        stats[key] = {
+          ingresos: 0,
+          gastosTotal: 0,
+          gastosSinPagoTC: 0,
+          pagoTC: 0,
+          balanceNeto: 0,
+          categorias: {},
+          mayoresGastos: [],
+        };
+      }
+      if (concept === "Ingresos") {
+        stats[key].ingresos += val;
+      } else if (concept === "Gastos") {
+        const absVal = Math.abs(val);
+        stats[key].gastosTotal += absVal;
+        if (String(desc).trim() === "Pago Tarjeta de Crédito") {
+          stats[key].pagoTC += absVal;
+        } else {
+          stats[key].gastosSinPagoTC += absVal;
+        }
+        const catKey = String(desc || "Varios").trim();
+        stats[key].categorias[catKey] = (stats[key].categorias[catKey] || 0) + absVal;
+        stats[key].mayoresGastos.push({
+          desc: catKey,
+          detail: String(detail || ""),
+          valor: absVal,
+          medio: String(method || ""),
+        });
+      }
+    }
+  });
+
+  for (const k of Object.keys(stats)) {
+    stats[k].balanceNeto = stats[k].ingresos - stats[k].gastosTotal;
+    stats[k].mayoresGastos.sort((a, b) => b.valor - a.valor);
+    stats[k].mayoresGastos = stats[k].mayoresGastos.slice(0, 5);
+  }
+
+  return stats;
+}
+
 export async function answerFinanceQuery(
   userQuestion: string,
   rowsData: Array<{ row: number; values: (string | number)[] }>
@@ -211,42 +274,28 @@ export async function answerFinanceQuery(
   const currentMonth = MONTHS[now.getMonth()];
   const currentYear = now.getFullYear();
 
-  // Filtrar los últimos 120 registros para dar suficiente contexto sin exceder tokens
-  const recentRecords = rowsData.slice(-120).map((r) => {
-    const [year, mSerial, concept, sub, desc, detail, val, , , method] = r.values;
-    let monthName = currentMonth;
-    if (typeof mSerial === "number") {
-      const d = new Date((mSerial - 25569) * 86400000);
-      monthName = MONTHS[d.getUTCMonth()] || currentMonth;
-    }
-    return {
-      año: year,
-      mes: monthName,
-      tipo: concept,
-      categoria: desc,
-      subcategoria: sub,
-      detalle: detail,
-      valor: typeof val === "number" ? val : Number(val) || 0,
-      medio: method,
-    };
-  });
+  const stats = computeFinanceStats(rowsData);
 
   const prompt = `
-Eres un asistente financiero personal para Colombia. Tienes acceso a los registros contables del usuario en Google Sheets.
+Eres un asistente financiero personal para Colombia. Tienes acceso a los cálculos matemáticos EXACTOS de los registros contables del usuario en Google Sheets.
 
-Fecha actual: ${currentMonth} de ${currentYear}.
+Fecha actual de referencia: ${currentMonth} de ${currentYear}.
 
 Pregunta del usuario: "${userQuestion}"
 
-Registros contables (los valores negativos son gastos, los positivos son ingresos):
-${JSON.stringify(recentRecords, null, 2)}
+Resumen estadístico y totales matemáticos por mes (calculados con precisión determinística):
+${JSON.stringify(stats, null, 2)}
 
-Instrucciones para responder:
-1. Responde a la pregunta del usuario con datos exactos calculados a partir de los registros provistos.
-2. Formatea los valores monetarios en pesos colombianos con formato COP (ej: <b>$ 150.000 COP</b>).
-3. Si la pregunta es sobre un mes o categoría en particular, calcula el total exacto sumando los valores correspondientes.
-4. Mantén la respuesta concisa, clara, directa y estructurada (máximo 2 a 4 oraciones bien presentadas o viñetas cortas si hay desglose).
-5. Usa formato HTML compatible con Telegram (<b>negrita</b>, <i>cursiva</i>, <code>código</code>) para destacar cifras y conceptos.
+Instrucciones estrictas para responder:
+1. Utiliza ÚNICAMENTE las cifras ya calculadas en el JSON de arriba. NO intentes recalcular o inventar sumas diferentes.
+2. Formato de moneda: Muestra siempre las cifras en pesos colombianos con formato legible (ej: <b>$ 17.024.407 COP</b>).
+3. Si el usuario pregunta por un mes específico (ej. "noviembre" o "noviembre 2026"):
+   - Ingresos: usa el valor exacto de "ingresos".
+   - Gastos totales: usa el valor exacto de "gastosTotal" (si aplica, puedes aclarar que $ ${stats["noviembre 2026"]?.pagoTC || 0} corresponden a pagos de tarjeta de crédito).
+   - Balance neto: usa "balanceNeto".
+4. Si preguntan por categorías o mayores gastos, usa los desgloses en "categorias" y "mayoresGastos".
+5. Mantén la respuesta concisa, clara, directa, amable y bien estructurada.
+6. Usa formato HTML compatible con Telegram (<b>negrita</b>, <i>cursiva</i>).
 `;
 
   const modelsToTry = ["gemini-3.5-flash", "gemini-3.5-flash-lite"];
