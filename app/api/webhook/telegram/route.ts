@@ -107,6 +107,22 @@ async function downloadTelegramFile(
 const DEFAULT_BOT_TOKEN = "9262451304:AAF03dpWTPKiy85ec7L1dpxNnRD0q3kmtUA";
 const DEFAULT_ALLOWED_USER_ID = "642799854";
 
+// Memoria caché para deduplicar reintentos de webhook de Telegram
+const processedUpdates = new Set<number>();
+const MAX_PROCESSED_CACHE = 1000;
+
+function isDuplicateUpdate(updateId: number): boolean {
+  if (processedUpdates.has(updateId)) {
+    return true;
+  }
+  processedUpdates.add(updateId);
+  if (processedUpdates.size > MAX_PROCESSED_CACHE) {
+    const first = processedUpdates.values().next().value;
+    if (first !== undefined) processedUpdates.delete(first);
+  }
+  return false;
+}
+
 // 1. Health check (GET)
 export async function GET() {
   return NextResponse.json({ status: "Telegram webhook endpoint is active" });
@@ -125,6 +141,12 @@ export async function POST(req: Request) {
 
   try {
     const update = await req.json();
+
+    // Deduplicación de webhooks de Telegram para evitar que un reintento vuelva a registrar un gasto
+    if (update?.update_id && isDuplicateUpdate(update.update_id)) {
+      console.log(`Update ${update.update_id} ya procesado, ignorando reintento.`);
+      return NextResponse.json({ ok: true });
+    }
 
     // 2.1. Manejo de botones interactivos (Callback Queries, ej. [Deshacer])
     if (update?.callback_query) {

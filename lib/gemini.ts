@@ -121,13 +121,20 @@ ${categoryList}
 Instrucciones de mapeo:
 1. "concept": Debe ser "Gastos" (compras, recibos, facturas, pagos, salidas, etc.) o "Ingresos" (sueldo, transferencias a favor, abonos recibidos, etc.).
 2. "amount": Valor numérico positivo (número entero en pesos colombianos COP). Ej: "5000" o "5 mil" o "5k" -> 5000; "2.5 millones" -> 2500000; "15000" -> 15000. Si es una factura o recibo, busca el TOTAL o TOTAL A PAGAR.
-3. "desc": DEBES seleccionar el concepto más afín y exacto de la lista oficial de arriba (devuelve únicamente el texto de la descripción, por ejemplo "Mercado", "Restaurante", "Panadería", "Gasolina", etc.). Si no hay coincidencia exacta, usa la más cercana o "Varios".
+3. "desc": DEBES seleccionar el concepto más afín y exacto de la lista oficial de arriba (devuelve únicamente el texto de la descripción, por ejemplo "Mercado", "Entretenimiento y Comidas", "Café", "Carro Gasolina", "Imprevistos", etc.):
+   - Si es comida fuera, restaurantes, bares, delivery, salidas -> "Entretenimiento y Comidas".
+   - Si es mercado, víveres, panadería, supermercado, droguería de alimentos -> "Mercado".
+   - Si es café, panadería pequeña o cafetería de paso -> "Café" o "Mercado".
+   - Si es gasolina o combustible -> "Carro Gasolina" o "Moto Gasolina".
+   - Si es comida/veterinaria para mascotas -> "Niñas Comida", "Niñas Baño" o "Medicamentos Zimba".
+   - Si son servicios públicos -> "Recibo Luz", "Recibo Agua", "Recibo Gas", "Recibo Claro", "Recibo Internet Movistar".
+   - Si no encaja en ninguna categoría cotidiana -> "Imprevistos".
 4. "detail": Detalle conciso del movimiento (ej. "Panadería barrio", "Almuerzo con compañeros", "Compra semanal Éxito", nombre del comercio o factura, etc.).
 5. "month": Mes al que aplica en minúsculas (ej. "${currentMonth}"). Si en el recibo o mensaje se menciona otro mes, usa ese mes en minúsculas. De lo contrario usa "${currentMonth}".
 6. "year": Año numérico (ej. ${currentYear}).
-7. "method": Debe ser estrictamente una de estas dos opciones:
-   - "Tarjeta de Crédito" (si menciona tarjeta, tc, crédito, visa, mastercard, etc.)
-   - "Cuenta Corriente/Ahorros" (si menciona débito, efectivo, transferencia, ahorros, cuenta, nequi, daviplata, etc. O por defecto si no especifica tarjeta de crédito).
+7. "method": DEBE SER POR DEFECTO "Tarjeta de Crédito":
+   - "Tarjeta de Crédito": ÚSALO POR DEFECTO siempre que el usuario no mencione medio de pago, o si menciona tarjeta, tc, crédito, visa, mastercard, etc.
+   - "Cuenta Corriente/Ahorros": ÚSALO ÚNICAMENTE si el usuario menciona explícitamente débito, efectivo, transferencia, cuenta de ahorros, ahorros, nequi, daviplata, etc.
 
 Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
 {
@@ -204,6 +211,17 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
       ? "Foto de recibo"
       : "Nota de voz";
 
+  const mStr = String(parsed.method || "").toLowerCase();
+  const isAccount =
+    mStr.includes("ahorro") ||
+    mStr.includes("corriente") ||
+    mStr.includes("débito") ||
+    mStr.includes("debito") ||
+    mStr.includes("efectivo") ||
+    mStr.includes("transferencia") ||
+    mStr.includes("nequi") ||
+    mStr.includes("daviplata");
+
   return {
     concept: parsed.concept === "Ingresos" ? "Ingresos" : "Gastos",
     amount: Math.abs(Number(parsed.amount) || 0),
@@ -211,9 +229,7 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
     detail: String(parsed.detail || originalRef).trim(),
     month: MONTHS.includes(monthLower) ? monthLower : currentMonth,
     year: Number(parsed.year) || currentYear,
-    method: String(parsed.method || "").includes("Crédito")
-      ? PAYMENT_METHODS[0]
-      : PAYMENT_METHODS[1],
+    method: isAccount ? PAYMENT_METHODS[1] : PAYMENT_METHODS[0], // Tarjeta de Crédito por defecto
   };
 }
 
