@@ -53,6 +53,7 @@ async function downloadTelegramAudio(
 }
 
 const DEFAULT_BOT_TOKEN = "9262451304:AAF03dpWTPKiy85ec7L1dpxNnRD0q3kmtUA";
+const DEFAULT_ALLOWED_USER_ID = "642799854";
 
 // 1. Health check (GET)
 export async function GET() {
@@ -88,8 +89,8 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Validación de seguridad opcional por ID de usuario de Telegram
-    const allowedUser = process.env.ALLOWED_TELEGRAM_USER_ID;
+    // Validación de seguridad por ID de usuario de Telegram
+    const allowedUser = process.env.ALLOWED_TELEGRAM_USER_ID || DEFAULT_ALLOWED_USER_ID;
     if (allowedUser && String(userId) !== allowedUser) {
       await sendTelegram(token, chatId, "⛔ <b>Acceso denegado</b>: Este bot es privado.");
       return NextResponse.json({ ok: true });

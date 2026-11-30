@@ -86,28 +86,37 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
     });
   }
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ parts }],
-      generationConfig: {
-        response_mime_type: "application/json",
-        temperature: 0.1,
-      },
-    }),
-  });
+  // Modelos compatibles con la API key (con fallback en caso de alta demanda)
+  const modelsToTry = ["gemini-3.5-flash", "gemini-3.5-flash-lite"];
+  let rawJson = "";
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Error en la API de Gemini (${response.status}): ${errText}`);
+  for (const model of modelsToTry) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts }],
+          generationConfig: {
+            response_mime_type: "application/json",
+            temperature: 0.1,
+          },
+        }),
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        rawJson = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+        if (rawJson) break;
+      }
+    } catch {
+      // Intentar con el siguiente modelo de fallback
+    }
   }
 
-  const data = await response.json();
-  const rawJson = data.candidates?.[0]?.content?.parts?.[0]?.text;
   if (!rawJson) {
-    throw new Error("Gemini no devolvió ninguna respuesta válida.");
+    throw new Error("No se pudo obtener una respuesta válida de Gemini.");
   }
 
   const parsed = JSON.parse(rawJson);
