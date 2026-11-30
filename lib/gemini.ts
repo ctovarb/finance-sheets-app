@@ -16,6 +16,25 @@ export type GeminiInput =
   | { type: "audio"; audioBase64: string; mimeType: string }
   | { type: "image"; imageBase64: string; mimeType: string; caption?: string };
 
+let cachedParams: { desc: string; sub: string }[] | null = null;
+let cachedParamsTime = 0;
+const PARAMS_CACHE_TTL = 1000 * 60 * 15; // 15 minutos de caché en memoria
+
+async function getParamsWithCache() {
+  const now = Date.now();
+  if (cachedParams && now - cachedParamsTime < PARAMS_CACHE_TTL) {
+    return cachedParams;
+  }
+  try {
+    cachedParams = await readParams();
+    cachedParamsTime = now;
+    return cachedParams;
+  } catch (err) {
+    if (cachedParams) return cachedParams;
+    throw err;
+  }
+}
+
 export function isQueryIntent(text: string): boolean {
   const t = text.trim().toLowerCase();
   if (t.startsWith("¿") || t.startsWith("?")) return true;
@@ -62,8 +81,8 @@ export async function parseExpenseWithGemini(
     throw new Error("GEMINI_API_KEY no está configurada en las variables de entorno.");
   }
 
-  // Obtenemos los conceptos/categorías oficiales de la hoja
-  const params = await readParams();
+  // Obtenemos los conceptos/categorías oficiales de la hoja (con caché en memoria)
+  const params = await getParamsWithCache();
   const categoryList = params.map((p) => `- ${p.desc} (Tipo: ${p.sub})`).join("\n");
 
   const now = new Date();
@@ -140,8 +159,8 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
     });
   }
 
-  // Modelos compatibles con la API key (con fallback en caso de alta demanda)
-  const modelsToTry = ["gemini-3.5-flash", "gemini-3.5-flash-lite"];
+  // Modelos compatibles con la API key (ultra-rápido flash-lite primero)
+  const modelsToTry = ["gemini-3.5-flash-lite", "gemini-3.5-flash"];
   let rawJson = "";
 
   for (const model of modelsToTry) {
@@ -298,7 +317,7 @@ Instrucciones estrictas para responder:
 6. Usa formato HTML compatible con Telegram (<b>negrita</b>, <i>cursiva</i>).
 `;
 
-  const modelsToTry = ["gemini-3.5-flash", "gemini-3.5-flash-lite"];
+  const modelsToTry = ["gemini-3.5-flash-lite", "gemini-3.5-flash"];
   for (const model of modelsToTry) {
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;

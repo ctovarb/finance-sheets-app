@@ -203,7 +203,7 @@ export async function POST(req: Request) {
 
     // 2.3. Comando /deshacer (borra el último registro)
     if (textTrimmed === "/deshacer" || textTrimmed === "/undo") {
-      await sendChatAction(token, chatId, "typing");
+      sendChatAction(token, chatId, "typing");
       const { rows } = await readAll();
       if (rows.length === 0) {
         await sendTelegram(token, chatId, "No hay registros en la hoja para deshacer.");
@@ -248,7 +248,7 @@ export async function POST(req: Request) {
 
     // 2.5. Consultas de finanzas en lenguaje natural (¿Cuánto he gastado?, /resumen, etc.)
     if (message.text && isQueryIntent(message.text)) {
-      await sendChatAction(token, chatId, "typing");
+      sendChatAction(token, chatId, "typing");
       const { rows } = await readAll();
       const answer = await answerFinanceQuery(message.text, rows);
       await sendTelegram(token, chatId, answer);
@@ -259,7 +259,7 @@ export async function POST(req: Request) {
     let parsedResult;
 
     if (message.photo && message.photo.length > 0) {
-      await sendChatAction(token, chatId, "typing");
+      sendChatAction(token, chatId, "typing");
       const photo = message.photo[message.photo.length - 1];
       const file = await downloadTelegramFile(token, photo.file_id);
       parsedResult = await parseExpenseWithGemini({
@@ -269,7 +269,7 @@ export async function POST(req: Request) {
         caption: message.caption,
       });
     } else if (message.voice || message.audio) {
-      await sendChatAction(token, chatId, "record_voice");
+      sendChatAction(token, chatId, "record_voice");
       const fileId = message.voice?.file_id || message.audio?.file_id;
       const file = await downloadTelegramFile(token, fileId);
       parsedResult = await parseExpenseWithGemini({
@@ -278,7 +278,7 @@ export async function POST(req: Request) {
         mimeType: file.mimeType,
       });
     } else if (message.text) {
-      await sendChatAction(token, chatId, "typing");
+      sendChatAction(token, chatId, "typing");
       parsedResult = await parseExpenseWithGemini(message.text);
     } else {
       await sendTelegram(
