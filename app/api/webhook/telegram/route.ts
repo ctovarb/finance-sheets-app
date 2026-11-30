@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
-import { parseExpenseWithGemini } from "@/lib/gemini";
-import { appendRow, monthSerial } from "@/lib/sheets";
+import {
+  parseExpenseWithGemini,
+  answerFinanceQuery,
+  isQueryIntent,
+} from "@/lib/gemini";
+import { appendRow, deleteRow, readAll, monthSerial } from "@/lib/sheets";
 import { DONE, MONTHS } from "@/lib/categories";
 
 const money = (v: number) =>
@@ -10,7 +14,12 @@ function escapeHtml(str: string): string {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-async function sendTelegram(token: string, chatId: number | string, textHtml: string) {
+async function sendTelegram(
+  token: string,
+  chatId: number | string,
+  textHtml: string,
+  replyMarkup?: Record<string, unknown>
+) {
   try {
     await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: "POST",
@@ -19,11 +28,47 @@ async function sendTelegram(token: string, chatId: number | string, textHtml: st
         chat_id: chatId,
         text: textHtml,
         parse_mode: "HTML",
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       }),
     });
   } catch (e) {
     console.error("Error enviando mensaje a Telegram:", e);
   }
+}
+
+async function editTelegramMessage(
+  token: string,
+  chatId: number | string,
+  messageId: number,
+  textHtml: string
+) {
+  try {
+    await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        message_id: messageId,
+        text: textHtml,
+        parse_mode: "HTML",
+      }),
+    });
+  } catch (e) {
+    console.error("Error editando mensaje en Telegram:", e);
+  }
+}
+
+async function answerCallbackQuery(token: string, callbackQueryId: string, text?: string) {
+  try {
+    await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        callback_query_id: callbackQueryId,
+        text,
+      }),
+    });
+  } catch {}
 }
 
 async function sendChatAction(token: string, chatId: number | string, action: string = "typing") {
@@ -36,20 +81,27 @@ async function sendChatAction(token: string, chatId: number | string, action: st
   } catch {}
 }
 
-async function downloadTelegramAudio(
+async function downloadTelegramFile(
   token: string,
   fileId: string
 ): Promise<{ base64: string; mimeType: string }> {
   const fileRes = await fetch(`https://api.telegram.org/bot${token}/getFile?file_id=${fileId}`);
   const fileData = await fileRes.json();
   if (!fileData.ok || !fileData.result?.file_path) {
-    throw new Error("No se pudo obtener el archivo de voz de Telegram.");
+    throw new Error("No se pudo obtener el archivo de Telegram.");
   }
   const filePath = fileData.result.file_path;
   const downloadRes = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`);
   const arrayBuffer = await downloadRes.arrayBuffer();
   const base64 = Buffer.from(arrayBuffer).toString("base64");
-  return { base64, mimeType: "audio/ogg" };
+  const ext = filePath.split(".").pop()?.toLowerCase();
+  const mimeType =
+    ext === "jpg" || ext === "jpeg"
+      ? "image/jpeg"
+      : ext === "png"
+      ? "image/png"
+      : "audio/ogg";
+  return { base64, mimeType };
 }
 
 const DEFAULT_BOT_TOKEN = "9262451304:AAF03dpWTPKiy85ec7L1dpxNnRD0q3kmtUA";
@@ -71,17 +123,47 @@ export async function POST(req: Request) {
     return new Response("Unauthorized", { status: 401 });
   }
 
-  let chatId: number | string | undefined;
-
   try {
     const update = await req.json();
-    const message = update?.message || update?.edited_message;
 
+    // 2.1. Manejo de botones interactivos (Callback Queries, ej. [Deshacer])
+    if (update?.callback_query) {
+      const cb = update.callback_query;
+      const cbUserId = cb.from?.id;
+      const cbChatId = cb.message?.chat?.id;
+      const cbMsgId = cb.message?.message_id;
+      const data = String(cb.data || "");
+
+      const allowedUser = process.env.ALLOWED_TELEGRAM_USER_ID || DEFAULT_ALLOWED_USER_ID;
+      if (allowedUser && String(cbUserId) !== allowedUser) {
+        await answerCallbackQuery(token, cb.id, "No tienes permiso para realizar esta acción.");
+        return NextResponse.json({ ok: true });
+      }
+
+      if (data.startsWith("undo_")) {
+        const rowNum = Number(data.replace("undo_", ""));
+        if (rowNum && rowNum > 0) {
+          await deleteRow(rowNum);
+          await answerCallbackQuery(token, cb.id, "Registro eliminado");
+          if (cbChatId && cbMsgId) {
+            await editTelegramMessage(
+              token,
+              cbChatId,
+              cbMsgId,
+              `🗑️ <b>Registro #${rowNum} eliminado correctamente de Google Sheets.</b>`
+            );
+          }
+        }
+      }
+      return NextResponse.json({ ok: true });
+    }
+
+    const message = update?.message || update?.edited_message;
     if (!message) {
       return NextResponse.json({ ok: true });
     }
 
-    chatId = message.chat?.id;
+    const chatId = message.chat?.id;
     const userId = message.from?.id;
     const userName = message.from?.first_name || message.from?.username || "Usuario";
 
@@ -89,37 +171,111 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Validación de seguridad por ID de usuario de Telegram
+    // Validación de seguridad por ID de usuario
     const allowedUser = process.env.ALLOWED_TELEGRAM_USER_ID || DEFAULT_ALLOWED_USER_ID;
     if (allowedUser && String(userId) !== allowedUser) {
       await sendTelegram(token, chatId, "⛔ <b>Acceso denegado</b>: Este bot es privado.");
       return NextResponse.json({ ok: true });
     }
 
-    // Comando /start o /ayuda
-    if (message.text === "/start" || message.text === "/ayuda" || message.text === "/help") {
+    const textTrimmed = (message.text || "").trim();
+
+    // 2.2. Comando /start o /ayuda
+    if (textTrimmed === "/start" || textTrimmed === "/ayuda" || textTrimmed === "/help") {
       const welcome =
         `👋 ¡Hola <b>${escapeHtml(userName)}</b>!\n\n` +
-        `Soy tu asistente de finanzas personales. Puedes registrar gastos o ingresos escribiéndome o enviándome una <b>nota de voz</b> 🎙️:\n\n` +
-        `• <i>«Gasté 5.000 en panadería con TC»</i>\n` +
-        `• <i>«Pagué 45.000 de gasolina en efectivo»</i>\n` +
-        `• <i>«Me consignaron 1.500.000 de sueldo»</i>\n\n` +
-        `Lo clasificaré automáticamente y lo guardaré en tu hoja de Google Sheets 📊.\n\n` +
-        `ℹ️ <i>Tu ID de Telegram es:</i> <code>${userId}</code> (puedes agregarlo en Vercel como <code>ALLOWED_TELEGRAM_USER_ID</code> para asegurar tu bot).`;
+        `Soy tu asistente de finanzas personales conectado a Google Sheets 📊.\n\n` +
+        `<b>¿Qué puedes hacer?</b>\n` +
+        `• <b>Registrar gastos o ingresos:</b> Escribe o manda una nota de voz 🎙️:\n` +
+        `  <i>«Gasté 15.000 en panadería con TC»</i>\n` +
+        `  <i>«Pagué 50.000 de gasolina en efectivo»</i>\n` +
+        `  <i>«Me consignaron 2.500.000 de sueldo»</i>\n` +
+        `• <b>Fotos de recibos o facturas 📸:</b> Tómale una foto a un recibo o tirilla de pago y la IA extraerá el total y concepto automáticamente.\n` +
+        `• <b>Consultas de balance y gastos 🔍:</b>\n` +
+        `  <i>«¿Cuánto he gastado este mes?»</i>\n` +
+        `  <i>«¿Cuánto llevo en mercado en noviembre?»</i>\n` +
+        `  <i>«¿Cómo voy este mes?»</i>\n` +
+        `• <b>Deshacer y borrar 🗑️:</b>\n` +
+        `  Usa el botón <b>[Deshacer]</b> debajo de cada registro, o escribe <code>/deshacer</code> o <code>/borrar [fila]</code>.`;
       await sendTelegram(token, chatId, welcome);
       return NextResponse.json({ ok: true });
     }
 
+    // 2.3. Comando /deshacer (borra el último registro)
+    if (textTrimmed === "/deshacer" || textTrimmed === "/undo") {
+      await sendChatAction(token, chatId, "typing");
+      const { rows } = await readAll();
+      if (rows.length === 0) {
+        await sendTelegram(token, chatId, "No hay registros en la hoja para deshacer.");
+        return NextResponse.json({ ok: true });
+      }
+      const last = rows[rows.length - 1];
+      await deleteRow(last.row);
+      const desc = String(last.values[4] || "Sin concepto");
+      const detail = String(last.values[5] || "");
+      const val = Number(last.values[6]) || 0;
+      await sendTelegram(
+        token,
+        chatId,
+        `🗑️ <b>Último registro eliminado (Fila #${last.row}):</b>\n\n` +
+          `• <b>Concepto:</b> ${escapeHtml(desc)}\n` +
+          `• <b>Detalle:</b> ${escapeHtml(detail)}\n` +
+          `• <b>Valor:</b> ${escapeHtml(money(Math.abs(val)))}`
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    // 2.4. Comando /borrar <número_fila>
+    if (textTrimmed.startsWith("/borrar") || textTrimmed.startsWith("/eliminar")) {
+      const parts = textTrimmed.split(/\s+/);
+      const rowNum = Number(parts[1]);
+      if (!rowNum || isNaN(rowNum)) {
+        await sendTelegram(
+          token,
+          chatId,
+          "Por favor indica el número de fila a borrar, por ejemplo:\n<code>/borrar 452</code>"
+        );
+        return NextResponse.json({ ok: true });
+      }
+      await deleteRow(rowNum);
+      await sendTelegram(
+        token,
+        chatId,
+        `🗑️ <b>Fila #${rowNum} eliminada correctamente de Google Sheets.</b>`
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    // 2.5. Consultas de finanzas en lenguaje natural (¿Cuánto he gastado?, /resumen, etc.)
+    if (message.text && isQueryIntent(message.text)) {
+      await sendChatAction(token, chatId, "typing");
+      const { rows } = await readAll();
+      const answer = await answerFinanceQuery(message.text, rows);
+      await sendTelegram(token, chatId, answer);
+      return NextResponse.json({ ok: true });
+    }
+
+    // 2.6. Procesar Registro (Texto, Nota de Voz o Foto de Recibo)
     let parsedResult;
 
-    if (message.voice || message.audio) {
+    if (message.photo && message.photo.length > 0) {
+      await sendChatAction(token, chatId, "typing");
+      const photo = message.photo[message.photo.length - 1];
+      const file = await downloadTelegramFile(token, photo.file_id);
+      parsedResult = await parseExpenseWithGemini({
+        type: "image",
+        imageBase64: file.base64,
+        mimeType: file.mimeType,
+        caption: message.caption,
+      });
+    } else if (message.voice || message.audio) {
       await sendChatAction(token, chatId, "record_voice");
       const fileId = message.voice?.file_id || message.audio?.file_id;
-      const audio = await downloadTelegramAudio(token, fileId);
+      const file = await downloadTelegramFile(token, fileId);
       parsedResult = await parseExpenseWithGemini({
         type: "audio",
-        audioBase64: audio.base64,
-        mimeType: message.voice?.mime_type || "audio/ogg",
+        audioBase64: file.base64,
+        mimeType: file.mimeType,
       });
     } else if (message.text) {
       await sendChatAction(token, chatId, "typing");
@@ -128,7 +284,7 @@ export async function POST(req: Request) {
       await sendTelegram(
         token,
         chatId,
-        "Por favor envíame un mensaje de texto o una nota de voz con el detalle del gasto o ingreso."
+        "Por favor envíame un mensaje de texto, nota de voz o foto de recibo."
       );
       return NextResponse.json({ ok: true });
     }
@@ -178,19 +334,23 @@ export async function POST(req: Request) {
       `📅 <b>Período:</b> ${escapeHtml(parsedResult.month)} ${parsedResult.year}\n` +
       `📌 <b>Fila en Sheets:</b> #${rowNumber}`;
 
-    await sendTelegram(token, chatId, reply);
+    const replyMarkup = {
+      inline_keyboard: [
+        [
+          {
+            text: "🗑️ Deshacer registro",
+            callback_data: `undo_${rowNumber}`,
+          },
+        ],
+      ],
+    };
+
+    await sendTelegram(token, chatId, reply, replyMarkup);
 
     return NextResponse.json({ ok: true, row: rowNumber });
   } catch (err) {
     console.error("Error en webhook de Telegram:", err);
     const msg = (err as Error).message || "Ocurrió un error inesperado";
-    if (chatId) {
-      await sendTelegram(
-        token,
-        chatId,
-        `⚠️ <b>Error procesando registro:</b>\n<code>${escapeHtml(msg)}</code>`
-      );
-    }
     return NextResponse.json({ ok: true, error: msg });
   }
 }

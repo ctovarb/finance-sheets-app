@@ -13,7 +13,46 @@ export type ParsedExpense = {
 
 export type GeminiInput =
   | { type: "text"; text: string }
-  | { type: "audio"; audioBase64: string; mimeType: string };
+  | { type: "audio"; audioBase64: string; mimeType: string }
+  | { type: "image"; imageBase64: string; mimeType: string; caption?: string };
+
+export function isQueryIntent(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  if (t.startsWith("¿") || t.startsWith("?")) return true;
+  if (
+    t.startsWith("/resumen") ||
+    t.startsWith("/balance") ||
+    t.startsWith("/gastos") ||
+    t.startsWith("/totales")
+  ) {
+    return true;
+  }
+  const queryKeywords = [
+    "cuánto he gastado",
+    "cuanto he gastado",
+    "cuánto llevo",
+    "cuanto llevo",
+    "cuánto gasté",
+    "cuanto gaste",
+    "cómo voy",
+    "como voy",
+    "saldo",
+    "balance",
+    "resumen",
+    "total de gastos",
+    "total gastos",
+    "mis gastos",
+    "en qué he gastado",
+    "en que he gastado",
+    "mayor gasto",
+    "cuánto hay",
+    "cuanto hay",
+    "cuánto me queda",
+    "cuanto me queda",
+    "informe",
+  ];
+  return queryKeywords.some((k) => t.includes(k));
+}
 
 export async function parseExpenseWithGemini(
   input: string | GeminiInput
@@ -32,16 +71,24 @@ export async function parseExpenseWithGemini(
   const currentYear = now.getFullYear();
 
   const isAudio = typeof input === "object" && input.type === "audio";
-  const userTextPrompt =
-    typeof input === "string"
-      ? `Mensaje del usuario: "${input}"`
-      : input.type === "text"
-      ? `Mensaje del usuario: "${input.text}"`
-      : `El usuario ha enviado una nota de voz adjunta. Escúchala con atención y extrae la información del gasto o ingreso.`;
+  const isImage = typeof input === "object" && input.type === "image";
+
+  let userTextPrompt = "";
+  if (typeof input === "string") {
+    userTextPrompt = `Mensaje del usuario: "${input}"`;
+  } else if (input.type === "text") {
+    userTextPrompt = `Mensaje del usuario: "${input.text}"`;
+  } else if (input.type === "audio") {
+    userTextPrompt = `El usuario ha enviado una nota de voz adjunta. Escúchala con atención y extrae la información del gasto o ingreso.`;
+  } else if (input.type === "image") {
+    userTextPrompt = `El usuario ha adjuntado una FOTO de una factura, recibo o comprobante de pago.${
+      input.caption ? ` Comentario adicional del usuario: "${input.caption}"` : ""
+    }\nInspecciona la imagen detenidamente y extrae el valor total pagado, el concepto/descripción más afín, el comercio o detalle, y el medio de pago si es visible.`;
+  }
 
   const prompt = `
 Eres un asistente contable financiero personal para Colombia.
-Tu tarea es analizar el gasto o ingreso expresado por el usuario y extraer con precisión la información para registrarlo en una hoja de Google Sheets.
+Tu tarea es analizar el gasto, recibo, factura o ingreso expresado por el usuario y extraer con precisión la información para registrarlo en una hoja de Google Sheets.
 
 ${userTextPrompt}
 
@@ -53,14 +100,14 @@ Lista oficial de conceptos disponibles en la hoja:
 ${categoryList}
 
 Instrucciones de mapeo:
-1. "concept": Debe ser "Gastos" (si dice gasté, compré, pagué, debitaron, salida, etc.) o "Ingresos" (si dice me pagaron, recibí, sueldo, abono, consignaron, etc.).
-2. "amount": Valor numérico positivo (número entero en pesos colombianos COP). Ej: "5000" o "5 mil" o "5k" -> 5000; "2.5 millones" -> 2500000; "15000" -> 15000.
+1. "concept": Debe ser "Gastos" (compras, recibos, facturas, pagos, salidas, etc.) o "Ingresos" (sueldo, transferencias a favor, abonos recibidos, etc.).
+2. "amount": Valor numérico positivo (número entero en pesos colombianos COP). Ej: "5000" o "5 mil" o "5k" -> 5000; "2.5 millones" -> 2500000; "15000" -> 15000. Si es una factura o recibo, busca el TOTAL o TOTAL A PAGAR.
 3. "desc": DEBES seleccionar el concepto más afín y exacto de la lista oficial de arriba (devuelve únicamente el texto de la descripción, por ejemplo "Mercado", "Restaurante", "Panadería", "Gasolina", etc.). Si no hay coincidencia exacta, usa la más cercana o "Varios".
-4. "detail": Detalle conciso del movimiento (ej. "Panadería barrio", "Almuerzo con compañeros", "Compra semanal Éxito", etc.).
-5. "month": Mes al que aplica en minúsculas (ej. "${currentMonth}"). Si no se menciona otro mes, usa "${currentMonth}".
+4. "detail": Detalle conciso del movimiento (ej. "Panadería barrio", "Almuerzo con compañeros", "Compra semanal Éxito", nombre del comercio o factura, etc.).
+5. "month": Mes al que aplica en minúsculas (ej. "${currentMonth}"). Si en el recibo o mensaje se menciona otro mes, usa ese mes en minúsculas. De lo contrario usa "${currentMonth}".
 6. "year": Año numérico (ej. ${currentYear}).
 7. "method": Debe ser estrictamente una de estas dos opciones:
-   - "Tarjeta de Crédito" (si menciona tarjeta, tc, crédito, tarjeta de crédito, etc.)
+   - "Tarjeta de Crédito" (si menciona tarjeta, tc, crédito, visa, mastercard, etc.)
    - "Cuenta Corriente/Ahorros" (si menciona débito, efectivo, transferencia, ahorros, cuenta, nequi, daviplata, etc. O por defecto si no especifica tarjeta de crédito).
 
 Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
@@ -82,6 +129,13 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
       inline_data: {
         mime_type: input.mimeType || "audio/ogg",
         data: input.audioBase64,
+      },
+    });
+  } else if (isImage && typeof input === "object" && input.type === "image") {
+    parts.push({
+      inline_data: {
+        mime_type: input.mimeType || "image/jpeg",
+        data: input.imageBase64,
       },
     });
   }
@@ -111,7 +165,7 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
         if (rawJson) break;
       }
     } catch {
-      // Intentar con el siguiente modelo de fallback
+      // Siguiente modelo de fallback
     }
   }
 
@@ -127,6 +181,8 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
       ? input
       : input.type === "text"
       ? input.text
+      : input.type === "image"
+      ? "Foto de recibo"
       : "Nota de voz";
 
   return {
@@ -140,4 +196,81 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
       ? PAYMENT_METHODS[0]
       : PAYMENT_METHODS[1],
   };
+}
+
+export async function answerFinanceQuery(
+  userQuestion: string,
+  rowsData: Array<{ row: number; values: (string | number)[] }>
+): Promise<string> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY no está configurada en las variables de entorno.");
+  }
+
+  const now = new Date();
+  const currentMonth = MONTHS[now.getMonth()];
+  const currentYear = now.getFullYear();
+
+  // Filtrar los últimos 120 registros para dar suficiente contexto sin exceder tokens
+  const recentRecords = rowsData.slice(-120).map((r) => {
+    const [year, mSerial, concept, sub, desc, detail, val, , , method] = r.values;
+    let monthName = currentMonth;
+    if (typeof mSerial === "number") {
+      const d = new Date((mSerial - 25569) * 86400000);
+      monthName = MONTHS[d.getUTCMonth()] || currentMonth;
+    }
+    return {
+      año: year,
+      mes: monthName,
+      tipo: concept,
+      categoria: desc,
+      subcategoria: sub,
+      detalle: detail,
+      valor: typeof val === "number" ? val : Number(val) || 0,
+      medio: method,
+    };
+  });
+
+  const prompt = `
+Eres un asistente financiero personal para Colombia. Tienes acceso a los registros contables del usuario en Google Sheets.
+
+Fecha actual: ${currentMonth} de ${currentYear}.
+
+Pregunta del usuario: "${userQuestion}"
+
+Registros contables (los valores negativos son gastos, los positivos son ingresos):
+${JSON.stringify(recentRecords, null, 2)}
+
+Instrucciones para responder:
+1. Responde a la pregunta del usuario con datos exactos calculados a partir de los registros provistos.
+2. Formatea los valores monetarios en pesos colombianos con formato COP (ej: <b>$ 150.000 COP</b>).
+3. Si la pregunta es sobre un mes o categoría en particular, calcula el total exacto sumando los valores correspondientes.
+4. Mantén la respuesta concisa, clara, directa y estructurada (máximo 2 a 4 oraciones bien presentadas o viñetas cortas si hay desglose).
+5. Usa formato HTML compatible con Telegram (<b>negrita</b>, <i>cursiva</i>, <code>código</code>) para destacar cifras y conceptos.
+`;
+
+  const modelsToTry = ["gemini-3.5-flash", "gemini-3.5-flash-lite"];
+  for (const model of modelsToTry) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.1,
+          },
+        }),
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (text) return text.trim();
+      }
+    } catch {}
+  }
+
+  throw new Error("No se pudo obtener respuesta de Gemini para la consulta.");
 }
