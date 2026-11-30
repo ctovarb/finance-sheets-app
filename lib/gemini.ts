@@ -11,7 +11,13 @@ export type ParsedExpense = {
   method: string;
 };
 
-export async function parseExpenseWithGemini(userText: string): Promise<ParsedExpense> {
+export type GeminiInput =
+  | { type: "text"; text: string }
+  | { type: "audio"; audioBase64: string; mimeType: string };
+
+export async function parseExpenseWithGemini(
+  input: string | GeminiInput
+): Promise<ParsedExpense> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY no está configurada en las variables de entorno.");
@@ -25,11 +31,19 @@ export async function parseExpenseWithGemini(userText: string): Promise<ParsedEx
   const currentMonth = MONTHS[now.getMonth()];
   const currentYear = now.getFullYear();
 
+  const isAudio = typeof input === "object" && input.type === "audio";
+  const userTextPrompt =
+    typeof input === "string"
+      ? `Mensaje del usuario: "${input}"`
+      : input.type === "text"
+      ? `Mensaje del usuario: "${input.text}"`
+      : `El usuario ha enviado una nota de voz adjunta. Escúchala con atención y extrae la información del gasto o ingreso.`;
+
   const prompt = `
 Eres un asistente contable financiero personal para Colombia.
-Tu tarea es analizar el siguiente mensaje del usuario y extraer con precisión la información de un gasto o ingreso para registrarlo en una hoja de Google Sheets.
+Tu tarea es analizar el gasto o ingreso expresado por el usuario y extraer con precisión la información para registrarlo en una hoja de Google Sheets.
 
-Mensaje del usuario: "${userText}"
+${userTextPrompt}
 
 Contexto temporal de referencia:
 - Mes actual: ${currentMonth}
@@ -61,12 +75,23 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
 }
 `;
 
+  const parts: Array<Record<string, unknown>> = [{ text: prompt }];
+
+  if (isAudio && typeof input === "object" && input.type === "audio") {
+    parts.push({
+      inline_data: {
+        mime_type: input.mimeType || "audio/ogg",
+        data: input.audioBase64,
+      },
+    });
+  }
+
   const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
   const response = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
+      contents: [{ parts }],
       generationConfig: {
         response_mime_type: "application/json",
         temperature: 0.1,
@@ -88,13 +113,22 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
   const parsed = JSON.parse(rawJson);
   const monthLower = String(parsed.month || "").toLowerCase().trim();
 
+  const originalRef =
+    typeof input === "string"
+      ? input
+      : input.type === "text"
+      ? input.text
+      : "Nota de voz";
+
   return {
     concept: parsed.concept === "Ingresos" ? "Ingresos" : "Gastos",
     amount: Math.abs(Number(parsed.amount) || 0),
     desc: String(parsed.desc || "Varios").trim(),
-    detail: String(parsed.detail || userText).trim(),
+    detail: String(parsed.detail || originalRef).trim(),
     month: MONTHS.includes(monthLower) ? monthLower : currentMonth,
     year: Number(parsed.year) || currentYear,
-    method: String(parsed.method || "").includes("Crédito") ? PAYMENT_METHODS[0] : PAYMENT_METHODS[1],
+    method: String(parsed.method || "").includes("Crédito")
+      ? PAYMENT_METHODS[0]
+      : PAYMENT_METHODS[1],
   };
 }
