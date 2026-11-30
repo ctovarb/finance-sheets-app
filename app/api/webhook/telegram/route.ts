@@ -52,6 +52,8 @@ async function downloadTelegramAudio(
   return { base64, mimeType: "audio/ogg" };
 }
 
+const DEFAULT_BOT_TOKEN = "9262451304:AAF03dpWTPKiy85ec7L1dpxNnRD0q3kmtUA";
+
 // 1. Health check (GET)
 export async function GET() {
   return NextResponse.json({ status: "Telegram webhook endpoint is active" });
@@ -59,11 +61,7 @@ export async function GET() {
 
 // 2. Procesamiento de mensajes de Telegram (POST)
 export async function POST(req: Request) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  if (!token) {
-    console.error("Falta TELEGRAM_BOT_TOKEN en variables de entorno.");
-    return NextResponse.json({ ok: false, error: "Missing bot token" }, { status: 500 });
-  }
+  const token = process.env.TELEGRAM_BOT_TOKEN || DEFAULT_BOT_TOKEN;
 
   // Verificación opcional de secret token de Telegram
   const secretHeader = req.headers.get("x-telegram-bot-api-secret-token");
