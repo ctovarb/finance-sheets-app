@@ -101,11 +101,49 @@ async function write(row: number, v: Cell[]) {
 }
 
 export async function appendRow(v: Cell[]) {
-  const { rows } = await readRaw();
-  const free = rows.find((r) => !hasData(r.values));
-  const row = free ? free.row : HEADER_ROW + 1 + rows.length;
-  await write(row, v);
+  const [row] = await appendRows([v]);
   return row;
+}
+
+export async function appendRows(items: Cell[][]): Promise<number[]> {
+  if (items.length === 0) return [];
+  const { rows } = await readRaw();
+  const targetRows: number[] = [];
+
+  for (const r of rows) {
+    if (!hasData(r.values)) {
+      targetRows.push(r.row);
+      if (targetRows.length === items.length) break;
+    }
+  }
+
+  let nextRow = HEADER_ROW + 1 + rows.length;
+  while (targetRows.length < items.length) {
+    targetRows.push(nextRow++);
+  }
+
+  const data: { range: string; values: Cell[][] }[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const row = targetRows[i];
+    const v = items[i];
+    const subFormula = `=IF(F${row}="", "", IFERROR(XLOOKUP(F${row}, Parametros!$C$1:$C$98, Parametros!$D$1:$D$98), "No Encontrado"))`;
+    data.push(
+      { range: `'${SHEET_NAME}'!B${row}:D${row}`, values: [v.slice(0, 3)] },
+      { range: `'${SHEET_NAME}'!E${row}`, values: [[subFormula]] },
+      { range: `'${SHEET_NAME}'!F${row}:I${row}`, values: [v.slice(4, 8)] },
+      { range: `'${SHEET_NAME}'!K${row}`, values: [[v[9] ?? ""]] }
+    );
+  }
+
+  await getSheets().spreadsheets.values.batchUpdate({
+    spreadsheetId: SHEET_ID,
+    requestBody: {
+      valueInputOption: "USER_ENTERED",
+      data,
+    },
+  });
+
+  return targetRows;
 }
 
 export async function updateRow(row: number, v: Cell[]) {
@@ -114,16 +152,24 @@ export async function updateRow(row: number, v: Cell[]) {
 
 /** Borra los datos de un registro sin eliminar la fila (conserva fórmulas de E y J). */
 export async function deleteRow(row: number) {
-  if (row <= HEADER_ROW) throw new Error("Fila inválida");
+  await deleteRows([row]);
+}
+
+/** Borra los datos de múltiples registros sin eliminar filas (conserva fórmulas de E y J). */
+export async function deleteRows(rows: number[]) {
+  const valid = rows.filter((r) => r > HEADER_ROW);
+  if (valid.length === 0) throw new Error("Fila inválida");
+  const ranges: string[] = [];
+  for (const row of valid) {
+    ranges.push(
+      `'${SHEET_NAME}'!B${row}:D${row}`,
+      `'${SHEET_NAME}'!F${row}:I${row}`,
+      `'${SHEET_NAME}'!K${row}`
+    );
+  }
   await getSheets().spreadsheets.values.batchClear({
     spreadsheetId: SHEET_ID,
-    requestBody: {
-      ranges: [
-        `'${SHEET_NAME}'!B${row}:D${row}`,
-        `'${SHEET_NAME}'!F${row}:I${row}`,
-        `'${SHEET_NAME}'!K${row}`,
-      ],
-    },
+    requestBody: { ranges },
   });
 }
 

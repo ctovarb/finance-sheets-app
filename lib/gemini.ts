@@ -99,9 +99,38 @@ export function isQueryIntent(text: string): boolean {
   return queryKeywords.some((k) => t.includes(k));
 }
 
-export async function parseExpenseWithGemini(
+function normalizeParsedItem(
+  raw: Record<string, unknown>,
+  currentMonth: string,
+  currentYear: number,
+  originalRef: string
+): ParsedExpense {
+  const monthLower = String(raw.month || "").toLowerCase().trim();
+  const mStr = String(raw.method || "").toLowerCase();
+  const isAccount =
+    mStr.includes("ahorro") ||
+    mStr.includes("corriente") ||
+    mStr.includes("débito") ||
+    mStr.includes("debito") ||
+    mStr.includes("efectivo") ||
+    mStr.includes("transferencia") ||
+    mStr.includes("nequi") ||
+    mStr.includes("daviplata");
+
+  return {
+    concept: raw.concept === "Ingresos" ? "Ingresos" : "Gastos",
+    amount: Math.abs(Number(raw.amount) || 0),
+    desc: String(raw.desc || "Varios").trim(),
+    detail: String(raw.detail || originalRef).trim(),
+    month: MONTHS.includes(monthLower) ? monthLower : currentMonth,
+    year: Number(raw.year) || currentYear,
+    method: isAccount ? PAYMENT_METHODS[1] : PAYMENT_METHODS[0], // Tarjeta de Crédito por defecto
+  };
+}
+
+export async function parseExpensesWithGemini(
   input: string | GeminiInput
-): Promise<ParsedExpense> {
+): Promise<ParsedExpense[]> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY no está configurada en las variables de entorno.");
@@ -124,16 +153,16 @@ export async function parseExpenseWithGemini(
   } else if (input.type === "text") {
     userTextPrompt = `Mensaje del usuario: "${input.text}"`;
   } else if (input.type === "audio") {
-    userTextPrompt = `El usuario ha enviado una nota de voz adjunta. Escúchala con atención y extrae la información del gasto o ingreso.`;
+    userTextPrompt = `El usuario ha enviado una nota de voz adjunta. Escúchala con atención y extrae TODOS los gastos o ingresos independientes mencionados.`;
   } else if (input.type === "image") {
-    userTextPrompt = `El usuario ha adjuntado una FOTO de una factura, recibo o comprobante de pago.${
+    userTextPrompt = `El usuario ha adjuntado una IMAGEN (puede ser una factura/recibo único O una captura de pantalla con MÚLTIPLES notificaciones/movimientos bancarios, ej. Google Wallet, Apple Pay, notificaciones del banco o extracto).${
       input.caption ? ` Comentario adicional del usuario: "${input.caption}"` : ""
-    }\nInspecciona la imagen detenidamente y extrae el valor total pagado, el concepto/descripción más afín, el comercio o detalle, y el medio de pago si es visible.`;
+    }\nInspecciona la imagen completa de arriba a abajo y extrae CADA transacción independiente que aparezca.`;
   }
 
   const prompt = `
 Eres un asistente contable financiero personal para Colombia.
-Tu tarea es analizar el gasto, recibo, factura o ingreso expresado por el usuario y extraer con precisión la información para registrarlo en una hoja de Google Sheets.
+Tu tarea es analizar los gastos, recibos, facturas, notificaciones de pago o ingresos expresados por el usuario y extraer con precisión CADA movimiento independiente para registrarlo en Google Sheets.
 
 ${userTextPrompt}
 
@@ -144,33 +173,41 @@ Contexto temporal de referencia:
 Lista oficial de conceptos disponibles en la hoja:
 ${categoryList}
 
-Instrucciones de mapeo:
+REGLA CRÍTICA SOBRE MÚLTIPLES TRANSACCIONES:
+- Si la imagen o el mensaje contiene VARIAS transacciones independientes (por ejemplo: una captura con 2, 3 o más notificaciones de Google Wallet / banco, un listado de movimientos, o un texto/audio como "gasté 10mil en pan y 50mil en gasolina"), DEBES devolver UN elemento separado dentro del arreglo "transactions" por CADA transacción. No omitas ninguna.
+- Si es UNA SOLA factura o tirilla de un mismo comercio con varios productos y un TOTAL final (ej. una factura de supermercado con leche, pan, huevos y TOTAL $85.000), devuelve UN SOLO elemento con el TOTAL pagado.
+
+Instrucciones de mapeo para cada elemento de "transactions":
 1. "concept": Debe ser "Gastos" (compras, recibos, facturas, pagos, salidas, etc.) o "Ingresos" (sueldo, transferencias a favor, abonos recibidos, etc.).
-2. "amount": Valor numérico positivo (número entero en pesos colombianos COP). Ej: "5000" o "5 mil" o "5k" -> 5000; "2.5 millones" -> 2500000; "15000" -> 15000. Si es una factura o recibo, busca el TOTAL o TOTAL A PAGAR.
+2. "amount": Valor numérico positivo (número entero en pesos colombianos COP, sin puntos ni comas de miles). Ej: "COP 94,430" -> 94430; "5 mil" o "5k" -> 5000; "2.5 millones" -> 2500000. Si es una factura o recibo único, usa el TOTAL o TOTAL A PAGAR.
 3. "desc": DEBES seleccionar el concepto más afín y exacto de la lista oficial de arriba (devuelve únicamente el texto de la descripción, por ejemplo "Mercado", "Entretenimiento y Comidas", "Café", "Carro Gasolina", "Imprevistos", etc.):
    - Si es comida fuera, restaurantes, bares, delivery, salidas -> "Entretenimiento y Comidas".
-   - Si es mercado, víveres, panadería, supermercado, droguería de alimentos -> "Mercado".
+   - Si es mercado, víveres, panadería, supermercado -> "Mercado".
    - Si es café, panadería pequeña o cafetería de paso -> "Café" o "Mercado".
    - Si es gasolina o combustible -> "Carro Gasolina" o "Moto Gasolina".
    - Si es comida/veterinaria para mascotas -> "Niñas Comida", "Niñas Baño" o "Medicamentos Zimba".
    - Si son servicios públicos -> "Recibo Luz", "Recibo Agua", "Recibo Gas", "Recibo Claro", "Recibo Internet Movistar".
    - Si no encaja en ninguna categoría cotidiana -> "Imprevistos".
-4. "detail": Detalle conciso del movimiento (ej. "Panadería barrio", "Almuerzo con compañeros", "Compra semanal Éxito", nombre del comercio o factura, etc.).
+4. "detail": Detalle conciso del movimiento (ej. nombre exacto del comercio como "MEDIPIEL FONTANAR", "Almuerzo con compañeros", "Compra semanal Éxito", etc.).
 5. "month": Mes al que aplica en minúsculas (ej. "${currentMonth}"). Si en el recibo o mensaje se menciona otro mes, usa ese mes en minúsculas. De lo contrario usa "${currentMonth}".
 6. "year": Año numérico (ej. ${currentYear}).
 7. "method": DEBE SER POR DEFECTO "Tarjeta de Crédito":
-   - "Tarjeta de Crédito": ÚSALO POR DEFECTO siempre que el usuario no mencione medio de pago, o si menciona tarjeta, tc, crédito, visa, mastercard, etc.
-   - "Cuenta Corriente/Ahorros": ÚSALO ÚNICAMENTE si el usuario menciona explícitamente débito, efectivo, transferencia, cuenta de ahorros, ahorros, nequi, daviplata, etc.
+   - "Tarjeta de Crédito": ÚSALO POR DEFECTO siempre que no se mencione medio de pago, o si menciona tarjeta, tc, crédito, visa, mastercard, amex, google wallet con tarjeta de crédito, etc.
+   - "Cuenta Corriente/Ahorros": ÚSALO ÚNICAMENTE si menciona explícitamente débito, efectivo, transferencia, cuenta de ahorros, ahorros, nequi, daviplata, etc.
 
 Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
 {
-  "concept": "Gastos" | "Ingresos",
-  "amount": number,
-  "desc": string,
-  "detail": string,
-  "month": string,
-  "year": number,
-  "method": "Tarjeta de Crédito" | "Cuenta Corriente/Ahorros"
+  "transactions": [
+    {
+      "concept": "Gastos" | "Ingresos",
+      "amount": number,
+      "desc": string,
+      "detail": string,
+      "month": string,
+      "year": number,
+      "method": "Tarjeta de Crédito" | "Cuenta Corriente/Ahorros"
+    }
+  ]
 }
 `;
 
@@ -226,7 +263,6 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
   }
 
   const parsed = JSON.parse(rawJson);
-  const monthLower = String(parsed.month || "").toLowerCase().trim();
 
   const originalRef =
     typeof input === "string"
@@ -237,25 +273,33 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
       ? "Foto de recibo"
       : "Nota de voz";
 
-  const mStr = String(parsed.method || "").toLowerCase();
-  const isAccount =
-    mStr.includes("ahorro") ||
-    mStr.includes("corriente") ||
-    mStr.includes("débito") ||
-    mStr.includes("debito") ||
-    mStr.includes("efectivo") ||
-    mStr.includes("transferencia") ||
-    mStr.includes("nequi") ||
-    mStr.includes("daviplata");
+  const rawList: Array<Record<string, unknown>> = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.transactions)
+    ? parsed.transactions
+    : parsed && typeof parsed === "object"
+    ? [parsed]
+    : [];
 
+  return rawList
+    .map((item) => normalizeParsedItem(item, currentMonth, currentYear, originalRef))
+    .filter((item) => item.amount > 0);
+}
+
+export async function parseExpenseWithGemini(
+  input: string | GeminiInput
+): Promise<ParsedExpense> {
+  const list = await parseExpensesWithGemini(input);
+  if (list.length > 0) return list[0];
+  const now = new Date();
   return {
-    concept: parsed.concept === "Ingresos" ? "Ingresos" : "Gastos",
-    amount: Math.abs(Number(parsed.amount) || 0),
-    desc: String(parsed.desc || "Varios").trim(),
-    detail: String(parsed.detail || originalRef).trim(),
-    month: MONTHS.includes(monthLower) ? monthLower : currentMonth,
-    year: Number(parsed.year) || currentYear,
-    method: isAccount ? PAYMENT_METHODS[1] : PAYMENT_METHODS[0], // Tarjeta de Crédito por defecto
+    concept: "Gastos",
+    amount: 0,
+    desc: "Varios",
+    detail: "",
+    month: MONTHS[now.getMonth()],
+    year: now.getFullYear(),
+    method: PAYMENT_METHODS[0],
   };
 }
 

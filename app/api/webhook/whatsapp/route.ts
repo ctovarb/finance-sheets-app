@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { parseExpenseWithGemini } from "@/lib/gemini";
-import { appendRow, monthSerial } from "@/lib/sheets";
+import { parseExpensesWithGemini } from "@/lib/gemini";
+import { appendRows, monthSerial, Cell } from "@/lib/sheets";
 import { DONE, MONTHS } from "@/lib/categories";
 
 // Formato de moneda COP
@@ -64,10 +64,10 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Interpretar con Gemini
-    const result = await parseExpenseWithGemini(userText);
+    // Interpretar con Gemini (soporta uno o varios movimientos)
+    const results = await parseExpensesWithGemini(userText);
 
-    if (!result.amount || result.amount <= 0) {
+    if (results.length === 0) {
       await sendWhatsApp(
         phoneNumberId,
         fromNumber,
@@ -76,40 +76,55 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Guardar en Google Sheets (Hoja 2026)
-    const monthIdx = MONTHS.indexOf(result.month);
-    const mSerial = monthSerial(result.year, monthIdx >= 0 ? monthIdx : new Date().getMonth());
-    const val = result.concept === "Gastos" ? -Math.abs(result.amount) : Math.abs(result.amount);
+    // Guardar en Google Sheets (Hoja 2026) en una sola operación batch
+    const batchCells: Cell[][] = results.map((result) => {
+      const monthIdx = MONTHS.indexOf(result.month);
+      const mSerial = monthSerial(result.year, monthIdx >= 0 ? monthIdx : new Date().getMonth());
+      const val = result.concept === "Gastos" ? -Math.abs(result.amount) : Math.abs(result.amount);
+      // Layout: [Año, Mes, Concepto, Sub(vacío), Desc, Detalles, Valor, Estado, Saldo(vacío), Medio]
+      return [
+        result.year,
+        mSerial,
+        result.concept,
+        "",
+        result.desc,
+        result.detail,
+        val,
+        DONE,
+        "",
+        result.method,
+      ];
+    });
 
-    // Layout: [Año, Mes, Concepto, Sub(vacío), Desc, Detalles, Valor, Estado, Saldo(vacío), Medio]
-    const cells = [
-      result.year,
-      mSerial,
-      result.concept,
-      "",
-      result.desc,
-      result.detail,
-      val,
-      DONE,
-      "",
-      result.method,
-    ];
-
-    const rowNumber = await appendRow(cells);
+    const rowNumbers = await appendRows(batchCells);
 
     // Responder al usuario en WhatsApp con confirmación
-    const reply =
-      `✅ *Registro guardado en Finanzas*\n\n` +
-      `💵 *Valor:* ${money(result.amount)}\n` +
-      `🏷️ *Concepto:* ${result.desc}\n` +
-      `📝 *Detalles:* ${result.detail}\n` +
-      `💳 *Medio:* ${result.method}\n` +
-      `📅 *Período:* ${result.month} ${result.year}\n` +
-      `📌 *Fila en Sheets:* ${rowNumber}`;
+    let reply = "";
+    if (results.length === 1) {
+      const result = results[0];
+      reply =
+        `✅ *Registro guardado en Finanzas*\n\n` +
+        `💵 *Valor:* ${money(result.amount)}\n` +
+        `🏷️ *Concepto:* ${result.desc}\n` +
+        `📝 *Detalles:* ${result.detail}\n` +
+        `💳 *Medio:* ${result.method}\n` +
+        `📅 *Período:* ${result.month} ${result.year}\n` +
+        `📌 *Fila en Sheets:* ${rowNumbers[0]}`;
+    } else {
+      const total = results.reduce((acc, r) => acc + r.amount, 0);
+      const lines = results.map(
+        (r, idx) =>
+          `*${idx + 1}. ${money(r.amount)}* · ${r.desc}\n   📝 ${r.detail} · 💳 ${r.method} · 📌 #${rowNumbers[idx]}`
+      );
+      reply =
+        `✅ *${results.length} registros guardados en Finanzas*\n\n` +
+        `${lines.join("\n\n")}\n\n` +
+        `💰 *Total:* ${money(total)}`;
+    }
 
     await sendWhatsApp(phoneNumberId, fromNumber, reply);
 
-    return NextResponse.json({ ok: true, row: rowNumber });
+    return NextResponse.json({ ok: true, rows: rowNumbers });
   } catch (err) {
     console.error("Error en webhook de WhatsApp:", err);
     return NextResponse.json({ ok: false, error: (err as Error).message }, { status: 200 });

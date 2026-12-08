@@ -1,13 +1,15 @@
 import { NextResponse } from "next/server";
 import {
-  parseExpenseWithGemini,
+  parseExpensesWithGemini,
+  ParsedExpense,
   answerFinanceQuery,
   isQueryIntent,
   isReminderQuery,
 } from "@/lib/gemini";
 import {
-  appendRow,
+  appendRows,
   deleteRow,
+  deleteRows,
   readAll,
   monthSerial,
   readReminders,
@@ -15,6 +17,7 @@ import {
   unpayReminder,
   serialDate,
   Reminder,
+  Cell,
 } from "@/lib/sheets";
 import { DONE, MONTHS } from "@/lib/categories";
 
@@ -173,7 +176,43 @@ export async function POST(req: Request) {
         return NextResponse.json({ ok: true });
       }
 
-      if (data.startsWith("undo_")) {
+      if (data.startsWith("undobatch_")) {
+        const tokens = data.replace("undobatch_", "").split(",").filter(Boolean);
+        const sheetRows: number[] = [];
+        const remRows: number[] = [];
+        for (const tok of tokens) {
+          const [sStr, rStr] = tok.split(":");
+          const sNum = Number(sStr);
+          const rNum = rStr ? Number(rStr) : 0;
+          if (sNum > 0) sheetRows.push(sNum);
+          if (rNum > 0) remRows.push(rNum);
+        }
+
+        if (sheetRows.length > 0) {
+          await deleteRows(sheetRows);
+          for (const remRow of remRows) {
+            try {
+              await unpayReminder(remRow);
+            } catch (e) {
+              console.error("Error restaurando recordatorio:", e);
+            }
+          }
+          await answerCallbackQuery(token, cb.id, `${sheetRows.length} registros eliminados`);
+          if (cbChatId && cbMsgId) {
+            const extraMsg =
+              remRows.length > 0
+                ? `\n🔔 <i>Recordatorio(s) restaurado(s) a estado Pendiente.</i>`
+                : "";
+            const rowsText = sheetRows.map((r) => `#${r}`).join(", ");
+            await editTelegramMessage(
+              token,
+              cbChatId,
+              cbMsgId,
+              `🗑️ <b>${sheetRows.length} registros eliminados correctamente de Google Sheets</b> (${rowsText}).${extraMsg}`
+            );
+          }
+        }
+      } else if (data.startsWith("undo_")) {
         const parts = data.replace("undo_", "").split("_");
         const sheetRow = Number(parts[0]);
         const remRow = parts[1] ? Number(parts[1]) : null;
@@ -236,7 +275,7 @@ export async function POST(req: Request) {
         `  <i>«Gasté 15.000 en panadería con TC»</i>\n` +
         `  <i>«Pagué el recibo de la luz 120.000»</i> (liquida automáticamente el recordatorio)\n` +
         `  <i>«Me consignaron 2.500.000 de sueldo»</i>\n` +
-        `• <b>Fotos de recibos o facturas 📸:</b> Tómale una foto a un recibo o tirilla de pago y la IA extraerá el total y concepto automáticamente.\n` +
+        `• <b>Fotos de recibos o capturas 📸:</b> Tómale foto a una factura o sube una captura con varias notificaciones (ej. Google Wallet) y se registrarán todos los movimientos automáticamente.\n` +
         `• <b>Consultas de balance y gastos 🔍:</b>\n` +
         `  <i>«¿Cuánto he gastado este mes?»</i>\n` +
         `  <i>«¿Cuánto llevo en mercado en noviembre?»</i>\n` +
@@ -377,14 +416,14 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // 2.6. Procesar Registro (Texto, Nota de Voz o Foto de Recibo)
-    let parsedResult;
+    // 2.7. Procesar Registro(s) (Texto, Nota de Voz o Foto de Recibo / Captura múltiple)
+    let parsedList: ParsedExpense[] = [];
 
     if (message.photo && message.photo.length > 0) {
       sendChatAction(token, chatId, "typing");
       const photo = message.photo[message.photo.length - 1];
       const file = await downloadTelegramFile(token, photo.file_id);
-      parsedResult = await parseExpenseWithGemini({
+      parsedList = await parseExpensesWithGemini({
         type: "image",
         imageBase64: file.base64,
         mimeType: file.mimeType,
@@ -394,14 +433,14 @@ export async function POST(req: Request) {
       sendChatAction(token, chatId, "record_voice");
       const fileId = message.voice?.file_id || message.audio?.file_id;
       const file = await downloadTelegramFile(token, fileId);
-      parsedResult = await parseExpenseWithGemini({
+      parsedList = await parseExpensesWithGemini({
         type: "audio",
         audioBase64: file.base64,
         mimeType: file.mimeType,
       });
     } else if (message.text) {
       sendChatAction(token, chatId, "typing");
-      parsedResult = await parseExpenseWithGemini(message.text);
+      parsedList = await parseExpensesWithGemini(message.text);
     } else {
       await sendTelegram(
         token,
@@ -411,7 +450,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    if (!parsedResult.amount || parsedResult.amount <= 0) {
+    if (parsedList.length === 0) {
       await sendTelegram(
         token,
         chatId,
@@ -420,116 +459,202 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Guardar en Google Sheets (Hoja activa)
-    const monthIdx = MONTHS.indexOf(parsedResult.month);
-    const mSerial = monthSerial(
-      parsedResult.year,
-      monthIdx >= 0 ? monthIdx : new Date().getMonth()
-    );
-    const val =
-      parsedResult.concept === "Gastos"
-        ? -Math.abs(parsedResult.amount)
-        : Math.abs(parsedResult.amount);
-
-    // Revisar si coincide con un recordatorio pendiente del mismo período
-    let rowNumber: number;
-    let linkedReminder: Reminder | null = null;
-
+    // Leer recordatorios una sola vez para toda la operación
+    let reminders: Reminder[] = [];
     try {
-      const reminders = await readReminders();
+      reminders = await readReminders();
+    } catch (e) {
+      console.warn("No se pudieron leer recordatorios, continuando guardado directo:", e);
+    }
+
+    const norm = (s: string) =>
+      s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+
+    type SavedEntry = {
+      item: ParsedExpense;
+      rowNumber: number;
+      linkedReminder: Reminder | null;
+    };
+
+    const savedResults: Array<SavedEntry | null> = new Array(parsedList.length).fill(null);
+    const pendingBatch: Array<{ idx: number; item: ParsedExpense; cells: Cell[] }> = [];
+    const usedReminderRows = new Set<number>();
+
+    const buildCells = (item: ParsedExpense): Cell[] => {
+      const monthIdx = MONTHS.indexOf(item.month);
+      const mSerial = monthSerial(
+        item.year,
+        monthIdx >= 0 ? monthIdx : new Date().getMonth()
+      );
+      const val =
+        item.concept === "Gastos"
+          ? -Math.abs(item.amount)
+          : Math.abs(item.amount);
+      // Layout: [Año, Mes, Concepto, Sub, Desc, Detalles, Valor, Estado, Saldo, Medio]
+      return [
+        item.year,
+        mSerial,
+        item.concept,
+        "",
+        item.desc,
+        item.detail,
+        val,
+        DONE,
+        "",
+        item.method,
+      ];
+    };
+
+    for (let i = 0; i < parsedList.length; i++) {
+      const item = parsedList[i];
+      const monthIdx = MONTHS.indexOf(item.month);
       const targetMonthIdx = monthIdx >= 0 ? monthIdx : new Date().getMonth();
-      const targetYear = parsedResult.year;
+      const targetYear = item.year;
 
-      const norm = (s: string) =>
-        s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+      // Si es un solo movimiento, consideramos también el texto del usuario; si son varios, solo el detalle y concepto de cada ítem
+      const matchText =
+        parsedList.length === 1
+          ? `${message.text || ""} ${item.detail || ""} ${item.desc || ""}`
+          : `${item.detail || ""} ${item.desc || ""}`;
+      const userNorm = norm(matchText);
 
-      const userText = ((message.text || "") + " " + (parsedResult.detail || "") + " " + (parsedResult.desc || "")).toLowerCase();
-      const userNorm = norm(userText);
-
-      // Buscar si algún recordatorio pendiente hace match en descripción o detalle
       const match = reminders.find((r) => {
+        if (usedReminderRows.has(r.row)) return false;
         if (r.estado.trim().toLowerCase() === "pagado") return false;
         const d = serialDate(r.mes);
         if (d.getUTCMonth() !== targetMonthIdx || d.getUTCFullYear() !== targetYear) {
           return false;
         }
-
         const rDesc = norm(r.desc);
         const rDet = norm(r.detalle);
-
-        // Palabras clave o coincidencia directa
         const keywords = [rDesc, rDet].filter((k) => k.length > 2);
-        return keywords.some((k) => userNorm.includes(k) || (k.includes("luz") && userNorm.includes("luz")) || (k.includes("gas") && userNorm.includes("gas")) || (k.includes("agua") && userNorm.includes("agua")));
+        return keywords.some(
+          (k) =>
+            userNorm.includes(k) ||
+            (k.includes("luz") && userNorm.includes("luz")) ||
+            (k.includes("gas") && userNorm.includes("gas")) ||
+            (k.includes("agua") && userNorm.includes("agua"))
+        );
       });
 
       if (match) {
-        // Liquidar a través de payReminder para sincronizar 'Recordatorios' y '2026'
-        rowNumber = await payReminder(match.row, parsedResult.amount, parsedResult.method);
-        linkedReminder = match;
-      } else {
-        // Layout: [Año, Mes, Concepto, Sub, Desc, Detalles, Valor, Estado, Saldo, Medio]
-        const cells = [
-          parsedResult.year,
-          mSerial,
-          parsedResult.concept,
-          "",
-          parsedResult.desc,
-          parsedResult.detail,
-          val,
-          DONE,
-          "",
-          parsedResult.method,
-        ];
-        rowNumber = await appendRow(cells);
+        try {
+          const rowNumber = await payReminder(match.row, item.amount, item.method);
+          usedReminderRows.add(match.row);
+          savedResults[i] = { item, rowNumber, linkedReminder: match };
+          continue;
+        } catch (e) {
+          console.warn("Fallo vinculando recordatorio, guardando directamente:", e);
+        }
       }
-    } catch (e) {
-      console.warn("Fallo vinculando recordatorio, guardando directamente:", e);
-      const cells = [
-        parsedResult.year,
-        mSerial,
-        parsedResult.concept,
-        "",
-        parsedResult.desc,
-        parsedResult.detail,
-        val,
-        DONE,
-        "",
-        parsedResult.method,
-      ];
-      rowNumber = await appendRow(cells);
+
+      pendingBatch.push({ idx: i, item, cells: buildCells(item) });
     }
 
-    const linkedNote = linkedReminder
-      ? `\n🔔 <i>¡Recordatorio de «${escapeHtml(linkedReminder.desc)}» marcado como Pagado!</i>`
+    // Guardar todos los movimientos restantes en una sola operación batch en Google Sheets
+    if (pendingBatch.length > 0) {
+      const assignedRows = await appendRows(pendingBatch.map((b) => b.cells));
+      for (let j = 0; j < pendingBatch.length; j++) {
+        const entry = pendingBatch[j];
+        savedResults[entry.idx] = {
+          item: entry.item,
+          rowNumber: assignedRows[j],
+          linkedReminder: null,
+        };
+      }
+    }
+
+    const saved = savedResults.filter((x): x is SavedEntry => x !== null);
+
+    if (saved.length === 1) {
+      const { item, rowNumber, linkedReminder } = saved[0];
+      const linkedNote = linkedReminder
+        ? `\n🔔 <i>¡Recordatorio de «${escapeHtml(linkedReminder.desc)}» marcado como Pagado!</i>`
+        : "";
+
+      const reply =
+        `✅ <b>Registro guardado en Finanzas</b>${linkedNote}\n\n` +
+        `💵 <b>Valor:</b> ${escapeHtml(money(item.amount))}\n` +
+        `🏷️ <b>Concepto:</b> ${escapeHtml(linkedReminder ? linkedReminder.desc : item.desc)}\n` +
+        `📝 <b>Detalles:</b> ${escapeHtml(linkedReminder ? linkedReminder.detalle : item.detail)}\n` +
+        `💳 <b>Medio:</b> ${escapeHtml(item.method)}\n` +
+        `📅 <b>Período:</b> ${escapeHtml(item.month)} ${item.year}\n` +
+        `📌 <b>Fila en Sheets:</b> #${rowNumber}`;
+
+      const callbackData = linkedReminder
+        ? `undo_${rowNumber}_${linkedReminder.row}`
+        : `undo_${rowNumber}`;
+
+      const replyMarkup = {
+        inline_keyboard: [
+          [
+            {
+              text: "🗑️ Deshacer registro",
+              callback_data: callbackData,
+            },
+          ],
+        ],
+      };
+
+      await sendTelegram(token, chatId, reply, replyMarkup);
+      return NextResponse.json({ ok: true, row: rowNumber });
+    }
+
+    // Múltiples registros guardados
+    let totalAmount = 0;
+    const samePeriod = saved.every(
+      (s) => s.item.month === saved[0].item.month && s.item.year === saved[0].item.year
+    );
+
+    const lines = saved.map((s, idx) => {
+      totalAmount += s.item.amount;
+      const conceptLabel = s.linkedReminder ? s.linkedReminder.desc : s.item.desc;
+      const detailLabel = s.linkedReminder ? s.linkedReminder.detalle : s.item.detail;
+      const remTag = s.linkedReminder ? ` 🔔 <i>Recordatorio pagado</i>` : "";
+      const periodTag = samePeriod
+        ? ""
+        : ` · 📅 ${escapeHtml(s.item.month)} ${s.item.year}`;
+      const signPrefix = s.item.concept === "Ingresos" ? "+ " : "";
+      return (
+        `<b>${idx + 1}. ${signPrefix}${escapeHtml(money(s.item.amount))}</b> · ${escapeHtml(conceptLabel)}${remTag}\n` +
+        `   📝 ${escapeHtml(detailLabel)}\n` +
+        `   💳 ${escapeHtml(s.item.method)}${periodTag} · 📌 #${s.rowNumber}`
+      );
+    });
+
+    const periodLine = samePeriod
+      ? `\n📅 <b>Período:</b> ${escapeHtml(saved[0].item.month)} ${saved[0].item.year}`
       : "";
 
     const reply =
-      `✅ <b>Registro guardado en Finanzas</b>${linkedNote}\n\n` +
-      `💵 <b>Valor:</b> ${escapeHtml(money(parsedResult.amount))}\n` +
-      `🏷️ <b>Concepto:</b> ${escapeHtml(linkedReminder ? linkedReminder.desc : parsedResult.desc)}\n` +
-      `📝 <b>Detalles:</b> ${escapeHtml(linkedReminder ? linkedReminder.detalle : parsedResult.detail)}\n` +
-      `💳 <b>Medio:</b> ${escapeHtml(parsedResult.method)}\n` +
-      `📅 <b>Período:</b> ${escapeHtml(parsedResult.month)} ${parsedResult.year}\n` +
-      `📌 <b>Fila en Sheets:</b> #${rowNumber}`;
+      `✅ <b>${saved.length} registros guardados en Finanzas</b>\n\n` +
+      `${lines.join("\n\n")}\n\n` +
+      `💰 <b>Total:</b> ${escapeHtml(money(totalAmount))}` +
+      `${periodLine}\n` +
+      `<i>💡 Para borrar uno individual usa /borrar [fila]</i>`;
 
-    const callbackData = linkedReminder
-      ? `undo_${rowNumber}_${linkedReminder.row}`
-      : `undo_${rowNumber}`;
+    const batchPayload = saved
+      .map((s) => (s.linkedReminder ? `${s.rowNumber}:${s.linkedReminder.row}` : `${s.rowNumber}`))
+      .join(",");
+    const batchCallback = `undobatch_${batchPayload}`;
 
-    const replyMarkup = {
-      inline_keyboard: [
-        [
-          {
-            text: "🗑️ Deshacer registro",
-            callback_data: callbackData,
-          },
-        ],
-      ],
-    };
+    const replyMarkup =
+      batchCallback.length <= 64
+        ? {
+            inline_keyboard: [
+              [
+                {
+                  text: `🗑️ Deshacer los ${saved.length} registros`,
+                  callback_data: batchCallback,
+                },
+              ],
+            ],
+          }
+        : undefined;
 
     await sendTelegram(token, chatId, reply, replyMarkup);
 
-    return NextResponse.json({ ok: true, row: rowNumber });
+    return NextResponse.json({ ok: true, rows: saved.map((s) => s.rowNumber) });
   } catch (err) {
     console.error("Error en webhook de Telegram:", err);
     const msg = (err as Error).message || "Ocurrió un error inesperado";
