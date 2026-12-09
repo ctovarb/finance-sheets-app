@@ -13,30 +13,10 @@
 
 const WEBHOOK_URL = "https://finance-sheets-app.vercel.app/api/webhook/ingest";
 const APP_PASSWORD = "TU_APP_PASSWORD_AQUI"; // Misma clave que usas para abrir la app web
-const LABEL_NAME = "Finanzas/Registrado";
+const LABEL_NAME = "Finanzas-Registrado";
 
 // Solo procesa correos recibidos desde esta fecha (YYYY-MM-DD) para no duplicar compras anteriores
 const START_DATE_ISO = "2026-12-09T00:00:00-05:00";
-
-function getOrCreateLabel(name) {
-  return GmailApp.getUserLabelByName(name) || GmailApp.createLabel(name);
-}
-
-function extractReadableBody(msg) {
-  const plain = (msg.getPlainBody() || "").trim();
-  if (plain && /valor\s*:/i.test(plain) && /establecimiento\s*:/i.test(plain)) {
-    return plain;
-  }
-  // Fallback: limpiar HTML preservando saltos de línea entre ítems
-  const html = msg.getBody() || "";
-  return html
-    .replace(/<(br|\/p|\/div|\/li|\/tr)\s*\/?>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n\s+/g, "\n")
-    .trim();
-}
 
 function procesarComprasBBVA() {
   const props = PropertiesService.getScriptProperties();
@@ -45,7 +25,7 @@ function procesarComprasBBVA() {
   const processedSet = new Set(processedList);
 
   const startDate = new Date(START_DATE_ISO);
-  const label = getOrCreateLabel(LABEL_NAME);
+  const label = getOrCreateLabel_(LABEL_NAME);
 
   // Buscamos los correos recientes de BBVA (no excluimos por etiqueta de hilo porque Gmail
   // agrupa varias compras con asunto "Compra Exitosa" dentro del mismo hilo).
@@ -69,7 +49,7 @@ function procesarComprasBBVA() {
       const from = msg.getFrom() || "";
       if (!subject.toLowerCase().includes("compra exitosa")) continue;
 
-      const body = extractReadableBody(msg);
+      const body = extractReadableBody_(msg);
       const payload = {
         source: "BBVA TC",
         from,
@@ -115,4 +95,24 @@ function procesarComprasBBVA() {
     const trimmed = processedList.slice(-500);
     props.setProperty("PROCESSED_MSG_IDS", JSON.stringify(trimmed));
   }
+}
+
+function getOrCreateLabel_(name) {
+  return GmailApp.getUserLabelByName(name) || GmailApp.createLabel(name);
+}
+
+function extractReadableBody_(msg) {
+  const plain = (msg.getPlainBody() || "").trim();
+  if (plain && /valor\s*:/i.test(plain) && /establecimiento\s*:/i.test(plain)) {
+    return plain;
+  }
+  // Fallback: limpiar HTML preservando saltos de línea entre ítems
+  const html = msg.getBody() || "";
+  return html
+    .replace(/<(br|\/p|\/div|\/li|\/tr)\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n\s+/g, "\n")
+    .trim();
 }
