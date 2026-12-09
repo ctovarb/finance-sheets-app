@@ -24,6 +24,13 @@ const formatRegDate = (v: Cell | undefined): string => {
   return String(v).trim();
 };
 
+const formatRegDateLabel = (iso: string): string => {
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return iso;
+  const monthShort = MONTHS[Number(m[2]) - 1]?.slice(0, 3) || m[2];
+  return `${m[3]} ${monthShort} ${m[1]}`;
+};
+
 const cop = (n: number) =>
   n.toLocaleString("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 });
 
@@ -378,19 +385,24 @@ export default function CreditCardView({
                       {title}
                     </span>
                     <span className="block truncate text-xs text-white/50">
-                      {isPayment
-                        ? `Abono / Pago de Tarjeta${m.createdAt ? ` · ${m.createdAt}` : ""}`
-                        : `${m.sub} · ${m.createdAt || m.monthLabel}`}
+                      {isPayment ? "Abono / Pago de Tarjeta" : `${m.sub} · ${m.monthLabel}`}
                     </span>
                   </span>
 
-                  {/* Valor con signo */}
-                  <span
-                    className={`text-sm font-bold shrink-0 ${
-                      isPayment ? "text-emerald-400" : "text-white"
-                    }`}
-                  >
-                    {isPayment ? `+ ${cop(m.amount)}` : `- ${cop(m.amount)}`}
+                  {/* Valor con signo y fecha exacta si existe */}
+                  <span className="shrink-0 text-right">
+                    <span
+                      className={`block text-sm font-bold ${
+                        isPayment ? "text-emerald-400" : "text-white"
+                      }`}
+                    >
+                      {isPayment ? `+ ${cop(m.amount)}` : `- ${cop(m.amount)}`}
+                    </span>
+                    {m.createdAt && (
+                      <span className="mt-0.5 inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-white/65">
+                        📅 {formatRegDateLabel(m.createdAt)}
+                      </span>
+                    )}
                   </span>
                 </button>
               );

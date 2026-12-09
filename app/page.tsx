@@ -34,6 +34,13 @@ const formatRegDate = (v: Cell | undefined): string => {
   return String(v).trim();
 };
 
+const formatRegDateLabel = (iso: string): string => {
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return iso;
+  const monthShort = MONTHS[Number(m[2]) - 1]?.slice(0, 3) || m[2];
+  return `${m[3]} ${monthShort} ${m[1]}`;
+};
+
 type Form = {
   year: string; month: string; concept: string; desc: string;
   detail: string; amount: string; done: boolean; method: string;
@@ -546,10 +553,13 @@ export default function Home() {
         if (String(r.values[METHOD]) !== filterMethod) return false;
       }
       if (search.trim()) {
+        const regIso = formatRegDate(r.values[CREATED_AT]);
         const text = [
           ...r.values.slice(0, 1),
           monthName(r.values[MONTH]),
-          ...r.values.slice(2),
+          ...r.values.slice(2, 10),
+          regIso,
+          regIso ? formatRegDateLabel(regIso) : "",
           subOf.get(String(r.values[DESC])) || ""
         ]
           .join(" ")
@@ -1227,7 +1237,8 @@ export default function Home() {
                     >
                       {(() => {
                         const detailText = String(r.values[DETAIL]).trim() || String(r.values[DESC]);
-                        const regDate = formatRegDate(r.values[CREATED_AT]);
+                        const regIso = formatRegDate(r.values[CREATED_AT]);
+                        const regLabel = regIso ? formatRegDateLabel(regIso) : "";
                         return (
                           <>
                             <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#22223f] text-sm font-bold uppercase text-white shadow-inner">
@@ -1238,16 +1249,22 @@ export default function Home() {
                                 {detailText}
                               </span>
                               <span className="block truncate text-xs text-white/50">
-                                {regDate ? `${regDate} · ` : `${monthName(r.values[MONTH])} · `}
-                                {String(r.values[METHOD])}
+                                {monthName(r.values[MONTH])} · {String(r.values[METHOD])}
                               </span>
+                            </span>
+                            <span className="shrink-0 text-right">
+                              <span className={`block text-sm font-bold ${Number(v) < 0 ? "text-rose-400" : "text-emerald-400"}`}>
+                                {money(v)}
+                              </span>
+                              {regLabel && (
+                                <span className="mt-0.5 inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-white/65">
+                                  📅 {regLabel}
+                                </span>
+                              )}
                             </span>
                           </>
                         );
                       })()}
-                      <span className={`text-sm font-bold ${Number(v) < 0 ? "text-rose-400" : "text-emerald-400"}`}>
-                        {money(v)}
-                      </span>
                     </button>
                     <button
                       aria-label="Borrar registro"
