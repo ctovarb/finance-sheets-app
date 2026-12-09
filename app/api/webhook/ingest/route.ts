@@ -6,6 +6,7 @@ import {
   readReminders,
   payReminder,
   serialDate,
+  todayBogota,
   Reminder,
   Cell,
 } from "@/lib/sheets";
@@ -73,6 +74,7 @@ type BbvaParsed = {
   detail: string;
   month: string;
   year: number;
+  operationDate?: string;
   ref?: string;
   card?: string;
 };
@@ -93,6 +95,7 @@ function parseBbvaEmail(body: string): BbvaParsed | null {
   const now = new Date();
   let month = MONTHS[now.getMonth()];
   let year = now.getFullYear();
+  let operationDate: string | undefined;
 
   const dateIso = body.match(
     /Fecha(?:\s+de\s+la\s+operaci[oó]n)?\s*:\s*(\d{4})-(\d{2})-(\d{2})/i
@@ -107,6 +110,7 @@ function parseBbvaEmail(body: string): BbvaParsed | null {
     if (y >= 2020 && m >= 0 && m < 12) {
       year = y;
       month = MONTHS[m];
+      operationDate = `${dateIso[1]}-${dateIso[2]}-${dateIso[3]}`;
     }
   } else if (dateLatam) {
     const m = Number(dateLatam[2]) - 1;
@@ -114,6 +118,7 @@ function parseBbvaEmail(body: string): BbvaParsed | null {
     if (y >= 2020 && m >= 0 && m < 12) {
       year = y;
       month = MONTHS[m];
+      operationDate = `${dateLatam[3]}-${dateLatam[2]}-${dateLatam[1]}`;
     }
   }
 
@@ -125,6 +130,7 @@ function parseBbvaEmail(body: string): BbvaParsed | null {
     detail,
     month,
     year,
+    operationDate,
     ref: refMatch?.[1]?.trim(),
     card: cardMatch?.[1]?.trim(),
   };
@@ -283,9 +289,11 @@ export async function POST(req: Request) {
         );
       });
 
+      const createdAt = bbvaData?.operationDate || todayBogota();
+
       if (match) {
         try {
-          const rowNumber = await payReminder(match.row, item.amount, item.method);
+          const rowNumber = await payReminder(match.row, item.amount, item.method, createdAt);
           usedReminderRows.add(match.row);
           savedResults[i] = { item, rowNumber, linkedReminder: match };
           continue;
@@ -311,6 +319,7 @@ export async function POST(req: Request) {
           DONE,
           "",
           item.method,
+          createdAt,
         ],
       });
     }

@@ -12,8 +12,17 @@ import type { Tx } from "@/components/Summary";
 type Cell = string | number;
 type Row = { row: number; values: Cell[] };
 
-// Índices dentro de B:K de la hoja 2026
-const [, MONTH, CONCEPT, SUB, DESC, DETAIL, VALUE, , , METHOD] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+// Índices dentro de B:L de la hoja 2026
+const [, MONTH, CONCEPT, SUB, DESC, DETAIL, VALUE, , , METHOD, CREATED_AT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
+const formatRegDate = (v: Cell | undefined): string => {
+  if (v === undefined || v === null || v === "") return "";
+  if (typeof v === "number") {
+    const d = serialDate(v);
+    return isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
+  }
+  return String(v).trim();
+};
 
 const cop = (n: number) =>
   n.toLocaleString("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 });
@@ -32,6 +41,7 @@ export type CardMovement = {
   row: number;
   monthKey: number;
   monthLabel: string;
+  createdAt: string;
   type: "expense" | "payment";
   desc: string;
   detail: string;
@@ -90,6 +100,7 @@ export default function CreditCardView({
       const sub = String(r.values[SUB] ?? "").trim();
       const val = typeof r.values[VALUE] === "number" ? (r.values[VALUE] as number) : 0;
       const absVal = Math.abs(val);
+      const createdAt = formatRegDate(r.values[CREATED_AT]);
 
       if (absVal === 0) return;
 
@@ -99,6 +110,7 @@ export default function CreditCardView({
           row: r.row,
           monthKey: mKey,
           monthLabel: mLabel,
+          createdAt,
           type: "payment",
           desc,
           detail,
@@ -114,6 +126,7 @@ export default function CreditCardView({
           row: r.row,
           monthKey: mKey,
           monthLabel: mLabel,
+          createdAt,
           type: "expense",
           desc,
           detail,
@@ -365,7 +378,9 @@ export default function CreditCardView({
                       {title}
                     </span>
                     <span className="block truncate text-xs text-white/50">
-                      {isPayment ? "Abono / Pago de Tarjeta" : `${m.sub} · ${m.monthLabel}`}
+                      {isPayment
+                        ? `Abono / Pago de Tarjeta${m.createdAt ? ` · ${m.createdAt}` : ""}`
+                        : `${m.sub} · ${m.createdAt || m.monthLabel}`}
                     </span>
                   </span>
 

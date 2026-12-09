@@ -14,12 +14,30 @@ type Reminder = {
   desc: string; detalle: string; estimado: number; pagado: number | ""; estado: string;
 };
 
-// Índices dentro de B:K de la hoja 2026
-const [YEAR, MONTH, CONCEPT, SUB, DESC, DETAIL, VALUE, STATUS, , METHOD] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+// Índices dentro de B:L de la hoja 2026
+const [YEAR, MONTH, CONCEPT, SUB, DESC, DETAIL, VALUE, STATUS, , METHOD, CREATED_AT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
+const todayIso = () => {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+};
+
+const formatRegDate = (v: Cell | undefined): string => {
+  if (v === undefined || v === null || v === "") return "";
+  if (typeof v === "number") {
+    const d = serialDate(v);
+    return isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
+  }
+  return String(v).trim();
+};
 
 type Form = {
   year: string; month: string; concept: string; desc: string;
   detail: string; amount: string; done: boolean; method: string;
+  createdAt: string;
 };
 
 const emptyForm = (defaultMonth?: string, defaultYear?: string): Form => ({
@@ -27,6 +45,7 @@ const emptyForm = (defaultMonth?: string, defaultYear?: string): Form => ({
   month: defaultMonth || "octubre",
   concept: "Gastos", desc: "", detail: "", amount: "",
   done: true, method: PAYMENT_METHODS[0],
+  createdAt: todayIso(),
 });
 
 const money = (v: Cell) =>
@@ -46,13 +65,14 @@ function toValue(f: Form) {
 
 // El Subconcepto (índice 3) lo calcula la hoja con una fórmula: se envía vacío y el servidor lo ignora.
 function toCells(f: Form): Cell[] {
-  const c: Cell[] = new Array(10).fill("");
+  const c: Cell[] = new Array(11).fill("");
   c[YEAR] = Number(f.year);
   c[MONTH] = monthSerial(Number(f.year), MONTHS.indexOf(f.month));
   c[CONCEPT] = f.concept; c[DESC] = f.desc; c[DETAIL] = f.detail;
   c[VALUE] = toValue(f);
   c[STATUS] = DONE;
   c[METHOD] = f.method;
+  c[CREATED_AT] = f.createdAt || "";
   return c;
 }
 
@@ -68,6 +88,7 @@ function fromRow(v: Cell[]): Form {
     year: String(year), month: monthName(v[MONTH]), concept: String(v[CONCEPT]),
     desc: String(v[DESC]), detail: String(v[DETAIL]).trim(), amount: String(val),
     done: String(v[STATUS]).includes(DONE), method: String(v[METHOD]) || PAYMENT_METHODS[0],
+    createdAt: formatRegDate(v[CREATED_AT]),
   };
 }
 
@@ -838,10 +859,10 @@ export default function Home() {
                   />
                 </div>
 
-                {/* Mes y Año en una sola fila compacta */}
+                {/* Mes, Año y Fecha de registro */}
                 <div className="grid grid-cols-3 gap-2">
                   <div className="col-span-2 space-y-1">
-                    <span className="text-[10px] font-medium uppercase tracking-wider text-white/40">Mes</span>
+                    <span className="text-[10px] font-medium uppercase tracking-wider text-white/40">Mes (contable)</span>
                     <select
                       className="w-full rounded-xl bg-white/[0.03] border border-white/10 px-3 py-2 text-xs font-medium capitalize text-white outline-none focus:border-[#9b6ad8]"
                       value={form.month}
@@ -863,6 +884,17 @@ export default function Home() {
                       onChange={(e) => set("year", e.target.value)}
                     />
                   </div>
+                </div>
+
+                {/* Fecha de registro exacta (columna L, no afecta fórmulas de Mes) */}
+                <div className="space-y-1">
+                  <span className="text-[10px] font-medium uppercase tracking-wider text-white/40">Fecha registro</span>
+                  <input
+                    type="date"
+                    className="w-full rounded-xl bg-white/[0.03] border border-white/10 px-3 py-2 text-xs font-medium text-white outline-none focus:border-[#9b6ad8] [color-scheme:dark]"
+                    value={form.createdAt}
+                    onChange={(e) => set("createdAt", e.target.value)}
+                  />
                 </div>
 
                 {/* Medio de pago: Bullets minimalistas con ícono */}
@@ -1195,6 +1227,7 @@ export default function Home() {
                     >
                       {(() => {
                         const detailText = String(r.values[DETAIL]).trim() || String(r.values[DESC]);
+                        const regDate = formatRegDate(r.values[CREATED_AT]);
                         return (
                           <>
                             <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#22223f] text-sm font-bold uppercase text-white shadow-inner">
@@ -1205,7 +1238,8 @@ export default function Home() {
                                 {detailText}
                               </span>
                               <span className="block truncate text-xs text-white/50">
-                                {monthName(r.values[MONTH])} · {String(r.values[METHOD])}
+                                {regDate ? `${regDate} · ` : `${monthName(r.values[MONTH])} · `}
+                                {String(r.values[METHOD])}
                               </span>
                             </span>
                           </>
