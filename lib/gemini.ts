@@ -9,6 +9,8 @@ export type ParsedExpense = {
   month: string;
   year: number;
   method: string;
+  date?: string; // Fecha exacta YYYY-MM-DD si aparece en el recibo/lista (columna L)
+  rejected?: boolean; // true si la transacción aparece marcada como Rechazada/Declinada/Cancelada
 };
 
 export type GeminiInput =
@@ -117,6 +119,9 @@ function normalizeParsedItem(
     mStr.includes("nequi") ||
     mStr.includes("daviplata");
 
+  const rawDate = String(raw.date || "").trim();
+  const validDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : undefined;
+
   return {
     concept: raw.concept === "Ingresos" ? "Ingresos" : "Gastos",
     amount: Math.abs(Number(raw.amount) || 0),
@@ -125,6 +130,8 @@ function normalizeParsedItem(
     month: MONTHS.includes(monthLower) ? monthLower : currentMonth,
     year: Number(raw.year) || currentYear,
     method: isAccount ? PAYMENT_METHODS[1] : PAYMENT_METHODS[0], // Tarjeta de Crédito por defecto
+    date: validDate,
+    rejected: Boolean(raw.rejected),
   };
 }
 
@@ -173,13 +180,14 @@ Contexto temporal de referencia:
 Lista oficial de conceptos disponibles en la hoja:
 ${categoryList}
 
-REGLA CRÍTICA SOBRE MÚLTIPLES TRANSACCIONES:
-- Si la imagen o el mensaje contiene VARIAS transacciones independientes (por ejemplo: una captura con 2, 3 o más notificaciones de Google Wallet / banco, un listado de movimientos, o un texto/audio como "gasté 10mil en pan y 50mil en gasolina"), DEBES devolver UN elemento separado dentro del arreglo "transactions" por CADA transacción. No omitas ninguna.
+REGLA CRÍTICA SOBRE MÚLTIPLES TRANSACCIONES Y RECHAZOS:
+- Si la imagen o el mensaje contiene VARIAS transacciones independientes (por ejemplo: una captura o texto copiado de Google Wallet / banco, un listado de movimientos, o un texto/audio como "gasté 10mil en pan y 50mil en gasolina"), DEBES devolver UN elemento separado dentro del arreglo "transactions" por CADA transacción. No omitas ninguna.
 - Si es UNA SOLA factura o tirilla de un mismo comercio con varios productos y un TOTAL final (ej. una factura de supermercado con leche, pan, huevos y TOTAL $85.000), devuelve UN SOLO elemento con el TOTAL pagado.
+- TRANSACCIONES RECHAZADAS: En Google Wallet o extractos, cada fila es un intento independiente. Si una fila específica dice "Rechazado", "Declinado", "Fallido", "Cancelado", "Anulado" o "Reversado", marca "rejected": true SOLO en esa fila específica. Si hay OTRA fila del mismo comercio/valor que NO dice "Rechazado" (es aprobada), esa otra fila DEBE llevar "rejected": false (NO las cruces ni las canceles entre sí).
 
 Instrucciones de mapeo para cada elemento de "transactions":
 1. "concept": Debe ser "Gastos" (compras, recibos, facturas, pagos, salidas, etc.) o "Ingresos" (sueldo, transferencias a favor, abonos recibidos, etc.).
-2. "amount": Valor numérico positivo (número entero en pesos colombianos COP, sin puntos ni comas de miles). Ej: "COP 94,430" -> 94430; "5 mil" o "5k" -> 5000; "2.5 millones" -> 2500000. Si es una factura o recibo único, usa el TOTAL o TOTAL A PAGAR.
+2. "amount": Valor numérico positivo (número entero en pesos colombianos COP, sin puntos ni comas de miles). Ej: "COP 94,430" -> 94430; "$16,100" -> 16100; "5 mil" o "5k" -> 5000; "2.5 millones" -> 2500000. Si es una factura o recibo único, usa el TOTAL o TOTAL A PAGAR.
 3. "desc": DEBES seleccionar el concepto más afín y exacto de la lista oficial de arriba (devuelve únicamente el texto de la descripción, por ejemplo "Mercado", "Entretenimiento y Comidas", "Café", "Carro Gasolina", "Imprevistos", etc.):
    - Si es comida fuera, restaurantes, bares, delivery, salidas -> "Entretenimiento y Comidas".
    - Si es mercado, víveres, panadería, supermercado -> "Mercado".
@@ -188,12 +196,14 @@ Instrucciones de mapeo para cada elemento de "transactions":
    - Si es comida/veterinaria para mascotas -> "Niñas Comida", "Niñas Baño" o "Medicamentos Zimba".
    - Si son servicios públicos -> "Recibo Luz", "Recibo Agua", "Recibo Gas", "Recibo Claro", "Recibo Internet Movistar".
    - Si no encaja en ninguna categoría cotidiana -> "Imprevistos".
-4. "detail": Detalle conciso del movimiento (ej. nombre exacto del comercio como "MEDIPIEL FONTANAR", "Almuerzo con compañeros", "Compra semanal Éxito", etc.).
-5. "month": Mes al que aplica en minúsculas (ej. "${currentMonth}"). Si en el recibo o mensaje se menciona otro mes, usa ese mes en minúsculas. De lo contrario usa "${currentMonth}".
+4. "detail": Detalle conciso del movimiento (ej. nombre exacto del comercio como "MEDIPIEL FONTANAR", "Peaje Andes", "BOLD SA*LA OVEJA", etc.).
+5. "month": Mes al que aplica en minúsculas (ej. "${currentMonth}"). Si en el recibo, lista o mensaje se ve una fecha como "8 dic" o "10 nov", usa ese mes en minúsculas. De lo contrario usa "${currentMonth}".
 6. "year": Año numérico (ej. ${currentYear}).
-7. "method": DEBE SER POR DEFECTO "Tarjeta de Crédito":
+7. "date": Si en el recibo, notificación o lista aparece un día específico (ej. "10 dic", "8 dic", "2026-12-08"), devuelve la fecha exacta en formato "YYYY-MM-DD" (usando ${currentYear} si el año no aparece explícito). Si no se menciona ningún día específico, devuelve "".
+8. "method": DEBE SER POR DEFECTO "Tarjeta de Crédito":
    - "Tarjeta de Crédito": ÚSALO POR DEFECTO siempre que no se mencione medio de pago, o si menciona tarjeta, tc, crédito, visa, mastercard, amex, google wallet con tarjeta de crédito, etc.
    - "Cuenta Corriente/Ahorros": ÚSALO ÚNICAMENTE si menciona explícitamente débito, efectivo, transferencia, cuenta de ahorros, ahorros, nequi, daviplata, etc.
+9. "rejected": true SOLO si esa fila específica indica "Rechazado", "Declinado", "Fallido", "Cancelado" o "Reversado". En cualquier compra normal/aprobada, false.
 
 Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
 {
@@ -205,7 +215,9 @@ Responde ÚNICAMENTE un objeto JSON válido con esta estructura:
       "detail": string,
       "month": string,
       "year": number,
-      "method": "Tarjeta de Crédito" | "Cuenta Corriente/Ahorros"
+      "date": string,
+      "method": "Tarjeta de Crédito" | "Cuenta Corriente/Ahorros",
+      "rejected": boolean
     }
   ]
 }

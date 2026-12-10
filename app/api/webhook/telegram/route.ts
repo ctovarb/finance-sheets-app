@@ -16,6 +16,7 @@ import {
   payReminder,
   unpayReminder,
   serialDate,
+  todayBogota,
   Reminder,
   Cell,
 } from "@/lib/sheets";
@@ -23,6 +24,22 @@ import { DONE, MONTHS } from "@/lib/categories";
 
 const money = (v: number) =>
   v.toLocaleString("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 });
+
+function formatCellDate(v: Cell | undefined): string {
+  if (v === undefined || v === null || v === "") return "";
+  if (typeof v === "number") {
+    const d = serialDate(v);
+    return isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
+  }
+  return String(v).trim();
+}
+
+function daysBetweenIso(a: string, b: string): number | null {
+  const da = Date.parse(`${a}T00:00:00Z`);
+  const db = Date.parse(`${b}T00:00:00Z`);
+  if (isNaN(da) || isNaN(db)) return null;
+  return Math.abs(Math.round((da - db) / 86400000));
+}
 
 function escapeHtml(str: string): string {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -459,28 +476,158 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Leer recordatorios una sola vez para toda la operación
+    // Separar transacciones rechazadas (se ignoran sin cancelar otras filas aprobadas del mismo comercio)
+    const rejectedItems = parsedList.filter((item) => item.rejected);
+    const approvedItems = parsedList.filter((item) => !item.rejected);
+
+    const isPhoto = Boolean(message.photo && message.photo.length > 0);
+    const rawUserText = message.text || message.caption || "";
+    const looksLikeListImport =
+      isPhoto ||
+      parsedList.length > 1 ||
+      /mastercard|visa|amex|wallet|••\s*\d{4}|rechazad[oa]/i.test(rawUserText);
+
+    // Leer recordatorios (y filas existentes en paralelo si es lista/captura para validar duplicados)
     let reminders: Reminder[] = [];
+    let existingRows: Array<{ row: number; values: Cell[] }> = [];
     try {
-      reminders = await readReminders();
+      const [rems, allData] = await Promise.all([
+        readReminders().catch(() => [] as Reminder[]),
+        looksLikeListImport
+          ? readAll().catch(() => ({ headers: [], rows: [] as Array<{ row: number; values: Cell[] }> }))
+          : Promise.resolve({ headers: [], rows: [] as Array<{ row: number; values: Cell[] }> }),
+      ]);
+      reminders = rems;
+      existingRows = allData.rows;
     } catch (e) {
-      console.warn("No se pudieron leer recordatorios, continuando guardado directo:", e);
+      console.warn("Error leyendo contexto previo en Telegram:", e);
     }
 
     const norm = (s: string) =>
-      s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+      s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
+
+    // Filtrar duplicados 1-a-1 contra la hoja existente cuando se importa una lista o captura (ej. Google Wallet)
+    type SkippedDuplicate = {
+      item: ParsedExpense;
+      existingRow: number;
+      existingDetail: string;
+    };
+    const itemsToSave: ParsedExpense[] = [];
+    const skippedDuplicates: SkippedDuplicate[] = [];
+    const consumedExistingRows = new Set<number>();
+
+    if (looksLikeListImport && existingRows.length > 0) {
+      for (const item of approvedItems) {
+        const itemMonthIdx = MONTHS.indexOf(item.month);
+        const targetYear = item.year;
+        const itemDetailNorm = norm(item.detail || "");
+        const itemMethodNorm = norm(item.method || "");
+
+        const candidates = existingRows.filter((r) => {
+          if (consumedExistingRows.has(r.row)) return false;
+          const rConcept = String(r.values[2] ?? "");
+          if (rConcept !== item.concept) return false;
+          const rVal = typeof r.values[6] === "number" ? Math.abs(r.values[6] as number) : 0;
+          if (rVal !== item.amount) return false;
+
+          const rMethodNorm = norm(String(r.values[9] ?? ""));
+          if (rMethodNorm && itemMethodNorm && rMethodNorm !== itemMethodNorm) return false;
+
+          if (typeof r.values[1] === "number" && itemMonthIdx >= 0) {
+            const d = serialDate(r.values[1] as number);
+            if (d.getUTCMonth() !== itemMonthIdx || d.getUTCFullYear() !== targetYear) {
+              return false;
+            }
+          }
+
+          // Si ambas filas tienen fecha exacta (columna L), solo son duplicado si están a ≤ 1 día
+          const rowDate = formatCellDate(r.values[10]);
+          if (item.date && rowDate) {
+            const diff = daysBetweenIso(item.date, rowDate);
+            if (diff !== null && diff > 1) return false;
+          }
+
+          return true;
+        });
+
+        // Priorizar coincidencia por comercio/detalle; si no, tomar coincidencia exacta de valor+mes+medio
+        const exactMerchantMatch = candidates.find((r) => {
+          const rDet = norm(String(r.values[5] ?? ""));
+          const rDesc = norm(String(r.values[4] ?? ""));
+          if (!itemDetailNorm) return false;
+          return (
+            (rDet && (rDet.includes(itemDetailNorm) || itemDetailNorm.includes(rDet))) ||
+            (rDesc && (rDesc.includes(itemDetailNorm) || itemDetailNorm.includes(rDesc)))
+          );
+        });
+
+        const matchedRow = exactMerchantMatch || candidates[0];
+        if (matchedRow) {
+          consumedExistingRows.add(matchedRow.row);
+          const existingDetail =
+            String(matchedRow.values[5] ?? "").trim() ||
+            String(matchedRow.values[4] ?? "").trim() ||
+            "Registro existente";
+          skippedDuplicates.push({
+            item,
+            existingRow: matchedRow.row,
+            existingDetail,
+          });
+        } else {
+          itemsToSave.push(item);
+        }
+      }
+    } else {
+      itemsToSave.push(...approvedItems);
+    }
+
+    const buildSkippedFooter = () => {
+      const blocks: string[] = [];
+      if (skippedDuplicates.length > 0) {
+        const dupLines = skippedDuplicates.map(
+          (d) =>
+            `• <b>${escapeHtml(money(d.item.amount))}</b> · ${escapeHtml(d.item.detail)} <i>(ya en Fila #${d.existingRow}: ${escapeHtml(d.existingDetail)})</i>`
+        );
+        blocks.push(
+          `⏭️ <b>${skippedDuplicates.length} ${skippedDuplicates.length === 1 ? "duplicado omitido" : "duplicados omitidos"}:</b>\n${dupLines.join("\n")}`
+        );
+      }
+      if (rejectedItems.length > 0) {
+        const rejLines = rejectedItems.map(
+          (r) => `• <b>${escapeHtml(money(r.amount))}</b> · ${escapeHtml(r.detail)}`
+        );
+        blocks.push(
+          `🚫 <b>${rejectedItems.length} ${rejectedItems.length === 1 ? "rechazada ignorada" : "rechazadas ignoradas"}:</b>\n${rejLines.join("\n")}`
+        );
+      }
+      return blocks.length > 0 ? `\n\n${blocks.join("\n\n")}` : "";
+    };
+
+    if (itemsToSave.length === 0) {
+      await sendTelegram(
+        token,
+        chatId,
+        `ℹ️ <b>No se agregaron registros nuevos</b>${buildSkippedFooter()}`
+      );
+      return NextResponse.json({
+        ok: true,
+        skippedDuplicates: skippedDuplicates.length,
+        ignoredRejected: rejectedItems.length,
+      });
+    }
 
     type SavedEntry = {
       item: ParsedExpense;
       rowNumber: number;
       linkedReminder: Reminder | null;
+      createdAt: string;
     };
 
-    const savedResults: Array<SavedEntry | null> = new Array(parsedList.length).fill(null);
-    const pendingBatch: Array<{ idx: number; item: ParsedExpense; cells: Cell[] }> = [];
+    const savedResults: Array<SavedEntry | null> = new Array(itemsToSave.length).fill(null);
+    const pendingBatch: Array<{ idx: number; item: ParsedExpense; cells: Cell[]; createdAt: string }> = [];
     const usedReminderRows = new Set<number>();
 
-    const buildCells = (item: ParsedExpense): Cell[] => {
+    const buildCells = (item: ParsedExpense, createdAt: string): Cell[] => {
       const monthIdx = MONTHS.indexOf(item.month);
       const mSerial = monthSerial(
         item.year,
@@ -490,7 +637,7 @@ export async function POST(req: Request) {
         item.concept === "Gastos"
           ? -Math.abs(item.amount)
           : Math.abs(item.amount);
-      // Layout: [Año, Mes, Concepto, Sub, Desc, Detalles, Valor, Estado, Saldo, Medio]
+      // Layout: [Año, Mes, Concepto, Sub, Desc, Detalles, Valor, Estado, Saldo, Medio, FechaRegistro]
       return [
         item.year,
         mSerial,
@@ -502,18 +649,20 @@ export async function POST(req: Request) {
         DONE,
         "",
         item.method,
+        createdAt,
       ];
     };
 
-    for (let i = 0; i < parsedList.length; i++) {
-      const item = parsedList[i];
+    for (let i = 0; i < itemsToSave.length; i++) {
+      const item = itemsToSave[i];
+      const createdAt = item.date || todayBogota();
       const monthIdx = MONTHS.indexOf(item.month);
       const targetMonthIdx = monthIdx >= 0 ? monthIdx : new Date().getMonth();
       const targetYear = item.year;
 
       // Si es un solo movimiento, consideramos también el texto del usuario; si son varios, solo el detalle y concepto de cada ítem
       const matchText =
-        parsedList.length === 1
+        itemsToSave.length === 1 && !looksLikeListImport
           ? `${message.text || ""} ${item.detail || ""} ${item.desc || ""}`
           : `${item.detail || ""} ${item.desc || ""}`;
       const userNorm = norm(matchText);
@@ -539,16 +688,16 @@ export async function POST(req: Request) {
 
       if (match) {
         try {
-          const rowNumber = await payReminder(match.row, item.amount, item.method);
+          const rowNumber = await payReminder(match.row, item.amount, item.method, createdAt);
           usedReminderRows.add(match.row);
-          savedResults[i] = { item, rowNumber, linkedReminder: match };
+          savedResults[i] = { item, rowNumber, linkedReminder: match, createdAt };
           continue;
         } catch (e) {
           console.warn("Fallo vinculando recordatorio, guardando directamente:", e);
         }
       }
 
-      pendingBatch.push({ idx: i, item, cells: buildCells(item) });
+      pendingBatch.push({ idx: i, item, cells: buildCells(item, createdAt), createdAt });
     }
 
     // Guardar todos los movimientos restantes en una sola operación batch en Google Sheets
@@ -560,14 +709,16 @@ export async function POST(req: Request) {
           item: entry.item,
           rowNumber: assignedRows[j],
           linkedReminder: null,
+          createdAt: entry.createdAt,
         };
       }
     }
 
     const saved = savedResults.filter((x): x is SavedEntry => x !== null);
+    const skippedFooter = buildSkippedFooter();
 
     if (saved.length === 1) {
-      const { item, rowNumber, linkedReminder } = saved[0];
+      const { item, rowNumber, linkedReminder, createdAt } = saved[0];
       const linkedNote = linkedReminder
         ? `\n🔔 <i>¡Recordatorio de «${escapeHtml(linkedReminder.desc)}» marcado como Pagado!</i>`
         : "";
@@ -578,8 +729,9 @@ export async function POST(req: Request) {
         `🏷️ <b>Concepto:</b> ${escapeHtml(linkedReminder ? linkedReminder.desc : item.desc)}\n` +
         `📝 <b>Detalles:</b> ${escapeHtml(linkedReminder ? linkedReminder.detalle : item.detail)}\n` +
         `💳 <b>Medio:</b> ${escapeHtml(item.method)}\n` +
-        `📅 <b>Período:</b> ${escapeHtml(item.month)} ${item.year}\n` +
-        `📌 <b>Fila en Sheets:</b> #${rowNumber}`;
+        `📅 <b>Fecha:</b> ${escapeHtml(createdAt)} (${escapeHtml(item.month)} ${item.year})\n` +
+        `📌 <b>Fila en Sheets:</b> #${rowNumber}` +
+        skippedFooter;
 
       const callbackData = linkedReminder
         ? `undo_${rowNumber}_${linkedReminder.row}`
@@ -611,14 +763,12 @@ export async function POST(req: Request) {
       const conceptLabel = s.linkedReminder ? s.linkedReminder.desc : s.item.desc;
       const detailLabel = s.linkedReminder ? s.linkedReminder.detalle : s.item.detail;
       const remTag = s.linkedReminder ? ` 🔔 <i>Recordatorio pagado</i>` : "";
-      const periodTag = samePeriod
-        ? ""
-        : ` · 📅 ${escapeHtml(s.item.month)} ${s.item.year}`;
+      const dateTag = ` · 📅 ${escapeHtml(s.createdAt)}`;
       const signPrefix = s.item.concept === "Ingresos" ? "+ " : "";
       return (
         `<b>${idx + 1}. ${signPrefix}${escapeHtml(money(s.item.amount))}</b> · ${escapeHtml(conceptLabel)}${remTag}\n` +
         `   📝 ${escapeHtml(detailLabel)}\n` +
-        `   💳 ${escapeHtml(s.item.method)}${periodTag} · 📌 #${s.rowNumber}`
+        `   💳 ${escapeHtml(s.item.method)}${dateTag} · 📌 #${s.rowNumber}`
       );
     });
 
@@ -630,8 +780,9 @@ export async function POST(req: Request) {
       `✅ <b>${saved.length} registros guardados en Finanzas</b>\n\n` +
       `${lines.join("\n\n")}\n\n` +
       `💰 <b>Total:</b> ${escapeHtml(money(totalAmount))}` +
-      `${periodLine}\n` +
-      `<i>💡 Para borrar uno individual usa /borrar [fila]</i>`;
+      `${periodLine}` +
+      skippedFooter +
+      `\n\n<i>💡 Para borrar uno individual usa /borrar [fila]</i>`;
 
     const batchPayload = saved
       .map((s) => (s.linkedReminder ? `${s.rowNumber}:${s.linkedReminder.row}` : `${s.rowNumber}`))

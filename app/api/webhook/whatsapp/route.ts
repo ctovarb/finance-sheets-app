@@ -64,8 +64,8 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Interpretar con Gemini (soporta uno o varios movimientos)
-    const results = await parseExpensesWithGemini(userText);
+    // Interpretar con Gemini (soporta uno o varios movimientos, ignora rechazados)
+    const results = (await parseExpensesWithGemini(userText)).filter((r) => !r.rejected);
 
     if (results.length === 0) {
       await sendWhatsApp(
