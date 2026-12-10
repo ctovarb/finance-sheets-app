@@ -19,6 +19,10 @@ const LABEL_NAME = "Finanzas-Registrado";
 const START_DATE_ISO = "2026-12-09T00:00:00-05:00";
 
 function procesarComprasBBVA() {
+  if (!APP_PASSWORD || APP_PASSWORD === "TU_APP_PASSWORD_AQUI") {
+    throw new Error("Falta configurar APP_PASSWORD en la línea 15 del script.");
+  }
+
   const props = PropertiesService.getScriptProperties();
   const savedRaw = props.getProperty("PROCESSED_MSG_IDS");
   const processedList = savedRaw ? JSON.parse(savedRaw) : [];
@@ -29,8 +33,9 @@ function procesarComprasBBVA() {
 
   // Buscamos los correos recientes de BBVA (no excluimos por etiqueta de hilo porque Gmail
   // agrupa varias compras con asunto "Compra Exitosa" dentro del mismo hilo).
-  const query = `from:BBVA@bbvanet.com.co subject:"Compra Exitosa" newer_than:7d`;
+  const query = `from:bbva subject:"Compra Exitosa" newer_than:7d`;
   const threads = GmailApp.search(query, 0, 20);
+  Logger.log(`Hilos encontrados con "${query}": ${threads.length}`);
 
   if (threads.length === 0) return;
 
@@ -42,11 +47,18 @@ function procesarComprasBBVA() {
 
     for (const msg of messages) {
       const msgId = msg.getId();
-      if (processedSet.has(msgId)) continue;
-      if (msg.getDate() < startDate) continue;
-
+      const msgDate = msg.getDate();
       const subject = msg.getSubject() || "";
       const from = msg.getFrom() || "";
+
+      if (processedSet.has(msgId)) {
+        Logger.log(`Omitido (ya procesado): ${msgId} (${msgDate})`);
+        continue;
+      }
+      if (msgDate < startDate) {
+        Logger.log(`Omitido (anterior a START_DATE_ISO): ${msgId} (${msgDate})`);
+        continue;
+      }
       if (!subject.toLowerCase().includes("compra exitosa")) continue;
 
       const body = extractReadableBody_(msg);
@@ -71,14 +83,15 @@ function procesarComprasBBVA() {
         });
 
         const code = res.getResponseCode();
+        const text = res.getContentText();
         if (code >= 200 && code < 300) {
           processedList.push(msgId);
           processedSet.add(msgId);
           changed = true;
           threadProcessedAny = true;
-          Logger.log(`Registrado OK correo ${msgId}: ${res.getContentText()}`);
+          Logger.log(`Registrado OK correo ${msgId} (${msgDate}): ${text}`);
         } else {
-          Logger.log(`Error HTTP ${code} en correo ${msgId}: ${res.getContentText()}`);
+          Logger.log(`Error HTTP ${code} en correo ${msgId}: ${text}`);
         }
       } catch (e) {
         Logger.log(`Excepción enviando correo ${msgId}: ${e}`);
