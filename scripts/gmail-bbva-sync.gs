@@ -116,11 +116,13 @@ function procesarComprasBBVA() {
       }
 
       // 2.2. Enviar compra legítima al endpoint de Vercel
+      const emailDate = Utilities.formatDate(msgDate, "America/Bogota", "yyyy-MM-dd");
       const payload = {
         source: "BBVA TC",
         from,
         subject,
         body,
+        emailDate,
         externalId: `gmail_${msgId}`,
         method: "Tarjeta de Crédito",
       };
@@ -173,6 +175,7 @@ function procesarComprasBBVA() {
           from: rej.from,
           subject: rej.subject,
           body: rej.body,
+          emailDate: Utilities.formatDate(rej.msgDate, "America/Bogota", "yyyy-MM-dd"),
           externalId: `gmail_rej_${rej.msgId}`,
         }),
         muteHttpExceptions: true,

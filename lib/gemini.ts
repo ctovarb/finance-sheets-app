@@ -1,4 +1,4 @@
-import { readParams } from "./sheets";
+import { readParams, todayBogota } from "./sheets";
 import { MONTHS, PAYMENT_METHODS } from "./categories";
 
 export type ParsedExpense = {
@@ -140,9 +140,9 @@ export async function parseExpensesWithGemini(
   const params = await getParamsWithCache();
   const categoryList = params.map((p) => `- ${p.desc} (Tipo: ${p.sub})`).join("\n");
 
-  const now = new Date();
-  const currentMonth = MONTHS[now.getMonth()];
-  const currentYear = now.getFullYear();
+  const [bogYear, bogMonth] = todayBogota().split("-").map(Number);
+  const currentMonth = MONTHS[(bogMonth || 1) - 1] || MONTHS[0];
+  const currentYear = bogYear || new Date().getFullYear();
 
   const isAudio = typeof input === "object" && input.type === "audio";
   const isImage = typeof input === "object" && input.type === "image";
@@ -375,9 +375,9 @@ export async function answerFinanceQuery(
     throw new Error("GEMINI_API_KEY no está configurada en las variables de entorno.");
   }
 
-  const now = new Date();
-  const currentMonth = MONTHS[now.getMonth()];
-  const currentYear = now.getFullYear();
+  const [bogYear, bogMonth] = todayBogota().split("-").map(Number);
+  const currentMonth = MONTHS[(bogMonth || 1) - 1] || MONTHS[0];
+  const currentYear = bogYear || new Date().getFullYear();
 
   const stats = computeFinanceStats(rowsData);
 

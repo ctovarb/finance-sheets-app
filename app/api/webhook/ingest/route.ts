@@ -80,34 +80,45 @@ type BbvaParsed = {
   card?: string;
 };
 
-function extractBbvaDate(body: string): { month: string; year: number; operationDate?: string } {
-  const now = new Date();
-  let month = MONTHS[now.getMonth()];
-  let year = now.getFullYear();
-  let operationDate: string | undefined;
+function parseIsoDateParts(iso: string): { month: string; year: number; iso: string } | null {
+  const m = String(iso || "").trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const monthIdx = Number(m[2]) - 1;
+  if (y < 2020 || monthIdx < 0 || monthIdx > 11) return null;
+  return { month: MONTHS[monthIdx], year: y, iso: `${m[1]}-${m[2]}-${m[3]}` };
+}
+
+function extractBbvaDate(
+  body: string,
+  fallbackIso?: string
+): { month: string; year: number; operationDate?: string } {
+  // Base en zona horaria de Colombia (nunca UTC del servidor Vercel)
+  const bogotaFallback = parseIsoDateParts(fallbackIso || "") || parseIsoDateParts(todayBogota())!;
+  let month = bogotaFallback.month;
+  let year = bogotaFallback.year;
+  let operationDate: string | undefined = parseIsoDateParts(fallbackIso || "")?.iso;
 
   const dateIso = body.match(
     /Fecha(?:\s+de\s+la\s+operaci[oó]n)?\s*[*_]*\s*:\s*[*_]*\s*(\d{4})-(\d{2})-(\d{2})/i
   );
   const dateLatam = body.match(
-    /Fecha(?:\s+de\s+la\s+operaci[oó]n)?\s*[*_]*\s*:\s*[*_]*\s*(\d{2})\/(\d{2})\/(\d{4})/i
+    /Fecha(?:\s+de\s+la\s+operaci[oó]n)?\s*[*_]*\s*:\s*[*_]*\s*(\d{2})[\/-](\d{2})[\/-](\d{4})/i
   );
 
   if (dateIso) {
-    const y = Number(dateIso[1]);
-    const m = Number(dateIso[2]) - 1;
-    if (y >= 2020 && m >= 0 && m < 12) {
-      year = y;
-      month = MONTHS[m];
-      operationDate = `${dateIso[1]}-${dateIso[2]}-${dateIso[3]}`;
+    const p = parseIsoDateParts(`${dateIso[1]}-${dateIso[2]}-${dateIso[3]}`);
+    if (p) {
+      year = p.year;
+      month = p.month;
+      operationDate = p.iso;
     }
   } else if (dateLatam) {
-    const m = Number(dateLatam[2]) - 1;
-    const y = Number(dateLatam[3]);
-    if (y >= 2020 && m >= 0 && m < 12) {
-      year = y;
-      month = MONTHS[m];
-      operationDate = `${dateLatam[3]}-${dateLatam[2]}-${dateLatam[1]}`;
+    const p = parseIsoDateParts(`${dateLatam[3]}-${dateLatam[2]}-${dateLatam[1]}`);
+    if (p) {
+      year = p.year;
+      month = p.month;
+      operationDate = p.iso;
     }
   }
 
@@ -122,7 +133,7 @@ function isBbvaRejection(subject: string, body: string): boolean {
 }
 
 /** Extrae los datos de un correo de compra rechazada / no exitosa de BBVA. */
-function parseBbvaRejection(body: string): BbvaParsed | null {
+function parseBbvaRejection(body: string, fallbackIso?: string): BbvaParsed | null {
   const valMatch = body.match(/Valor\s*[*_]*\s*:\s*[*_]*\s*\$?\s*([\d.,]+)/i);
   if (!valMatch) return null;
   const amount = parseMoneyAmount(valMatch[1]);
@@ -139,7 +150,7 @@ function parseBbvaRejection(body: string): BbvaParsed | null {
     .replace(/^[*_\s]+|[*_\s]+$/g, "")
     .trim();
 
-  const { month, year, operationDate } = extractBbvaDate(body);
+  const { month, year, operationDate } = extractBbvaDate(body, fallbackIso);
   const cardMatch = body.match(/Tarjeta\s+terminada\s+en\s*[*_]*\s*:\s*[*_]*\s*([*\d]+)/i);
 
   return {
@@ -153,7 +164,7 @@ function parseBbvaRejection(body: string): BbvaParsed | null {
 }
 
 /** Extrae determinísticamente los campos de un correo de "Compra Exitosa" de BBVA Colombia. */
-function parseBbvaEmail(body: string): BbvaParsed | null {
+function parseBbvaEmail(body: string, fallbackIso?: string): BbvaParsed | null {
   const valMatch = body.match(/Valor\s*[*_]*\s*:\s*[*_]*\s*\$?\s*([\d.,]+)/i);
   const estMatch = body.match(/Establecimiento\s*[*_]*\s*:\s*[*_]*\s*([^\n\r]+)/i);
   if (!valMatch || !estMatch) return null;
@@ -166,7 +177,7 @@ function parseBbvaEmail(body: string): BbvaParsed | null {
     .trim();
   if (amount <= 0 || !detail) return null;
 
-  const { month, year, operationDate } = extractBbvaDate(body);
+  const { month, year, operationDate } = extractBbvaDate(body, fallbackIso);
   const cardMatch = body.match(/Tarjeta\s+terminada\s+en\s*[*_]*\s*:\s*[*_]*\s*([*\d]+)/i);
 
   return {
@@ -224,6 +235,7 @@ export async function POST(req: Request) {
     const rawBody = String(payload.body || payload.text || "").trim();
     const explicitMethod = String(payload.method || "").trim();
     const externalId = String(payload.externalId || "").trim();
+    const emailDate = parseIsoDateParts(String(payload.emailDate || ""))?.iso;
 
     if (!rawBody && !title) {
       return NextResponse.json({ ok: false, error: "Missing body/text" }, { status: 400 });
@@ -244,7 +256,7 @@ export async function POST(req: Request) {
 
     // 1. Manejo de compras rechazadas / no exitosas (elimina la fila si ya se había registrado)
     if (action === "reject" || (isBbva && isBbvaRejection(subject, rawBody))) {
-      const rej = parseBbvaRejection(rawBody);
+      const rej = parseBbvaRejection(rawBody, emailDate);
       if (!rej) {
         return NextResponse.json({ ok: true, skipped: true, reason: "rejection_unparseable" });
       }
@@ -317,7 +329,8 @@ export async function POST(req: Request) {
       });
     }
 
-    const bbvaData = isBbva ? parseBbvaEmail(rawBody) : null;
+    const bbvaData = isBbva ? parseBbvaEmail(rawBody, emailDate) : null;
+    const detectedDate = extractBbvaDate(rawBody, emailDate);
 
     let parsedList: ParsedExpense[] = [];
 
@@ -423,7 +436,8 @@ export async function POST(req: Request) {
         );
       });
 
-      const createdAt = bbvaData?.operationDate || todayBogota();
+      const createdAt =
+        bbvaData?.operationDate || detectedDate.operationDate || emailDate || todayBogota();
 
       if (match) {
         try {
