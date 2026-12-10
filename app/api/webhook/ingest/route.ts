@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { parseExpensesWithGemini, ParsedExpense } from "@/lib/gemini";
 import {
   appendRows,
+  deleteRow,
+  readAll,
   monthSerial,
   readReminders,
   payReminder,
@@ -75,33 +77,20 @@ type BbvaParsed = {
   month: string;
   year: number;
   operationDate?: string;
-  ref?: string;
   card?: string;
 };
 
-/** Extrae determinísticamente los campos de un correo de "Compra Exitosa" de BBVA Colombia. */
-function parseBbvaEmail(body: string): BbvaParsed | null {
-  const valMatch = body.match(/Valor\s*:\s*\$?\s*([\d.,]+)/i);
-  const estMatch = body.match(/Establecimiento\s*:\s*([^\n\r]+)/i);
-  if (!valMatch || !estMatch) return null;
-
-  const amount = parseMoneyAmount(valMatch[1]);
-  // Si el correo venía sin saltos de línea, cortar antes del siguiente campo ("Valor:", "Hora:", etc.)
-  const detail = estMatch[1]
-    .replace(/\s*(Valor|Hora|Fecha|Tarjeta)\s*:.*$/i, "")
-    .trim();
-  if (amount <= 0 || !detail) return null;
-
+function extractBbvaDate(body: string): { month: string; year: number; operationDate?: string } {
   const now = new Date();
   let month = MONTHS[now.getMonth()];
   let year = now.getFullYear();
   let operationDate: string | undefined;
 
   const dateIso = body.match(
-    /Fecha(?:\s+de\s+la\s+operaci[oó]n)?\s*:\s*(\d{4})-(\d{2})-(\d{2})/i
+    /Fecha(?:\s+de\s+la\s+operaci[oó]n)?\s*[*_]*\s*:\s*[*_]*\s*(\d{4})-(\d{2})-(\d{2})/i
   );
   const dateLatam = body.match(
-    /Fecha(?:\s+de\s+la\s+operaci[oó]n)?\s*:\s*(\d{2})\/(\d{2})\/(\d{4})/i
+    /Fecha(?:\s+de\s+la\s+operaci[oó]n)?\s*[*_]*\s*:\s*[*_]*\s*(\d{2})\/(\d{2})\/(\d{4})/i
   );
 
   if (dateIso) {
@@ -122,8 +111,36 @@ function parseBbvaEmail(body: string): BbvaParsed | null {
     }
   }
 
-  const refMatch = body.match(/Ref\s*:\s*([A-Za-z0-9_-]+)/i);
-  const cardMatch = body.match(/Tarjeta\s+terminada\s+en\s*:\s*([*\d]+)/i);
+  return { month, year, operationDate };
+}
+
+function isBbvaRejection(subject: string, body: string): boolean {
+  const text = `${subject}\n${body}`;
+  return /no\s+fue\s+exitosa|no\s+se\s+te\s+debit[oó]|compra\s+rechazada|transacci[oó]n\s+rechazada|operaci[oó]n\s+rechazada|declinada|reversada/i.test(
+    text
+  );
+}
+
+/** Extrae los datos de un correo de compra rechazada / no exitosa de BBVA. */
+function parseBbvaRejection(body: string): BbvaParsed | null {
+  const valMatch = body.match(/Valor\s*[*_]*\s*:\s*[*_]*\s*\$?\s*([\d.,]+)/i);
+  if (!valMatch) return null;
+  const amount = parseMoneyAmount(valMatch[1]);
+  if (amount <= 0) return null;
+
+  const merchantFromSentence = body.match(
+    /Tu\s+compra\s+en\s+([^\n\r]+?)\s+[*_]*no\s+fue\s+exitosa/i
+  );
+  const merchantFromField = body.match(/Establecimiento\s*[*_]*\s*:\s*[*_]*\s*([^\n\r]+)/i);
+
+  const rawDetail = merchantFromSentence?.[1] || merchantFromField?.[1] || "";
+  const detail = rawDetail
+    .replace(/\s*(Valor|Hora|Fecha|Tarjeta)\s*[*_]*\s*:.*$/i, "")
+    .replace(/^[*_\s]+|[*_\s]+$/g, "")
+    .trim();
+
+  const { month, year, operationDate } = extractBbvaDate(body);
+  const cardMatch = body.match(/Tarjeta\s+terminada\s+en\s*[*_]*\s*:\s*[*_]*\s*([*\d]+)/i);
 
   return {
     amount,
@@ -131,9 +148,51 @@ function parseBbvaEmail(body: string): BbvaParsed | null {
     month,
     year,
     operationDate,
-    ref: refMatch?.[1]?.trim(),
     card: cardMatch?.[1]?.trim(),
   };
+}
+
+/** Extrae determinísticamente los campos de un correo de "Compra Exitosa" de BBVA Colombia. */
+function parseBbvaEmail(body: string): BbvaParsed | null {
+  const valMatch = body.match(/Valor\s*[*_]*\s*:\s*[*_]*\s*\$?\s*([\d.,]+)/i);
+  const estMatch = body.match(/Establecimiento\s*[*_]*\s*:\s*[*_]*\s*([^\n\r]+)/i);
+  if (!valMatch || !estMatch) return null;
+
+  const amount = parseMoneyAmount(valMatch[1]);
+  // Si el correo venía sin saltos de línea, cortar antes del siguiente campo ("Valor:", "Hora:", etc.)
+  const detail = estMatch[1]
+    .replace(/\s*(Valor|Hora|Fecha|Tarjeta)\s*[*_]*\s*:.*$/i, "")
+    .replace(/^[*_\s]+|[*_\s]+$/g, "")
+    .trim();
+  if (amount <= 0 || !detail) return null;
+
+  const { month, year, operationDate } = extractBbvaDate(body);
+  const cardMatch = body.match(/Tarjeta\s+terminada\s+en\s*[*_]*\s*:\s*[*_]*\s*([*\d]+)/i);
+
+  return {
+    amount,
+    detail,
+    month,
+    year,
+    operationDate,
+    card: cardMatch?.[1]?.trim(),
+  };
+}
+
+function formatCellDate(v: Cell | undefined): string {
+  if (v === undefined || v === null || v === "") return "";
+  if (typeof v === "number") {
+    const d = serialDate(v);
+    return isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
+  }
+  return String(v).trim();
+}
+
+function daysBetweenIso(a: string, b: string): number | null {
+  const da = Date.parse(`${a}T00:00:00Z`);
+  const db = Date.parse(`${b}T00:00:00Z`);
+  if (isNaN(da) || isNaN(db)) return null;
+  return Math.abs(Math.round((da - db) / 86400000));
 }
 
 function isIngestAuthorized(req: Request): boolean {
@@ -154,8 +213,10 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
   }
 
+  let dedupKey = "";
   try {
     const payload = await req.json();
+    const action = String(payload.action || "").trim().toLowerCase();
     const source = String(payload.source || "").trim();
     const from = String(payload.from || "").trim();
     const subject = String(payload.subject || "").trim();
@@ -173,17 +234,90 @@ export async function POST(req: Request) {
       source.toLowerCase().includes("bbva") ||
       rawBody.toLowerCase().includes("bbva");
 
-    const bbvaData = isBbva ? parseBbvaEmail(rawBody) : null;
-
-    // Clave de deduplicación (messageId, Ref de BBVA, o texto normalizado)
-    const dedupKey =
-      externalId ||
-      (bbvaData?.ref ? `bbva_ref_${bbvaData.ref}` : "") ||
-      `${source}|${title}|${rawBody.slice(0, 160)}`;
+    // Clave de deduplicación (NO usar Ref:09919925 porque BBVA repite el mismo Ref en todos los correos)
+    dedupKey =
+      externalId || `${action}|${source}|${title}|${rawBody.slice(0, 160)}`;
 
     if (dedupKey && isDuplicate(dedupKey)) {
       return NextResponse.json({ ok: true, skipped: true, reason: "duplicate" });
     }
+
+    // 1. Manejo de compras rechazadas / no exitosas (elimina la fila si ya se había registrado)
+    if (action === "reject" || (isBbva && isBbvaRejection(subject, rawBody))) {
+      const rej = parseBbvaRejection(rawBody);
+      if (!rej) {
+        return NextResponse.json({ ok: true, skipped: true, reason: "rejection_unparseable" });
+      }
+
+      const { rows } = await readAll();
+      const norm = (s: string) =>
+        s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
+      const rejMerchant = norm(rej.detail);
+      const rejMonthIdx = MONTHS.indexOf(rej.month);
+
+      // Buscar del más reciente al más antiguo una fila de TC con mismo monto, comercio y fecha cercana
+      let targetRow: { row: number; detail: string; date: string } | null = null;
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const r = rows[i];
+        const concept = String(r.values[2] ?? "");
+        const method = String(r.values[9] ?? "");
+        const val = typeof r.values[6] === "number" ? Math.abs(r.values[6] as number) : 0;
+        if (concept !== "Gastos" || val !== rej.amount) continue;
+        if (!method.toLowerCase().includes("tarjeta")) continue;
+
+        const rowDetail = String(r.values[5] ?? "").trim();
+        const rowDetailNorm = norm(rowDetail);
+        if (rejMerchant && rowDetailNorm && !rowDetailNorm.includes(rejMerchant) && !rejMerchant.includes(rowDetailNorm)) {
+          continue;
+        }
+
+        const rowDate = formatCellDate(r.values[10]);
+        if (rej.operationDate && rowDate) {
+          const diff = daysBetweenIso(rej.operationDate, rowDate);
+          if (diff !== null && diff > 2) continue;
+        } else if (typeof r.values[1] === "number" && rejMonthIdx >= 0) {
+          const d = serialDate(r.values[1] as number);
+          if (d.getUTCMonth() !== rejMonthIdx || d.getUTCFullYear() !== rej.year) continue;
+        }
+
+        targetRow = { row: r.row, detail: rowDetail || rej.detail, date: rowDate || rej.operationDate || "" };
+        break;
+      }
+
+      if (!targetRow) {
+        return NextResponse.json({
+          ok: true,
+          skipped: true,
+          reason: "rejection_no_matching_row",
+          amount: rej.amount,
+          detail: rej.detail,
+        });
+      }
+
+      await deleteRow(targetRow.row);
+
+      const token = process.env.TELEGRAM_BOT_TOKEN || DEFAULT_BOT_TOKEN;
+      const chatId = process.env.ALLOWED_TELEGRAM_USER_ID || DEFAULT_ALLOWED_USER_ID;
+      if (token && chatId) {
+        await sendTelegram(
+          token,
+          chatId,
+          `🚫 <b>Registro eliminado automáticamente (Compra rechazada BBVA)</b>\n\n` +
+            `💵 <b>Valor:</b> ${escapeHtml(money(rej.amount))}\n` +
+            `📝 <b>Comercio:</b> ${escapeHtml(targetRow.detail)}\n` +
+            (targetRow.date ? `📅 <b>Fecha:</b> ${escapeHtml(targetRow.date)}\n` : "") +
+            `📌 <b>Fila eliminada:</b> #${targetRow.row}`
+        );
+      }
+
+      return NextResponse.json({
+        ok: true,
+        action: "deleted_rejected",
+        deletedRow: targetRow.row,
+      });
+    }
+
+    const bbvaData = isBbva ? parseBbvaEmail(rawBody) : null;
 
     let parsedList: ParsedExpense[] = [];
 
@@ -382,6 +516,8 @@ export async function POST(req: Request) {
       count: saved.length,
     });
   } catch (err) {
+    // Si hubo error 500, liberar dedupKey para permitir reintento posterior
+    if (dedupKey) processedKeys.delete(dedupKey);
     console.error("Error en webhook de ingest:", err);
     return NextResponse.json(
       { ok: false, error: (err as Error).message || "Unexpected error" },
