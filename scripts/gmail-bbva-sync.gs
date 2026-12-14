@@ -4,9 +4,9 @@
  *
  * Cómo instalar:
  * 1. Abre https://script.google.com y abre tu proyecto "Finanzas".
- * 2. Reemplaza el código por este archivo y verifica APP_PASSWORD en la línea 16.
+ * 2. Reemplaza el código por este archivo y verifica APP_PASSWORD en la línea 13.
  * 3. Ejecuta `procesarComprasBBVA` una vez para probar.
- * 4. En "Activadores" (ícono de reloj) configura `procesarComprasBBVA` cada 5 minutos.
+ * 4. En "Activadores" (ícono de reloj) configura `procesarComprasBBVA` cada 10 o 15 minutos.
  */
 
 const WEBHOOK_URL = "https://finance-sheets-app.vercel.app/api/webhook/ingest";
@@ -21,13 +21,44 @@ function procesarComprasBBVA() {
     throw new Error("Falta configurar APP_PASSWORD en la línea 13 del script.");
   }
 
+  // Evita que dos ejecuciones se solapen si Google tarda más de lo normal
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) {
+    Logger.log("Otra ejecución sigue en curso; se omite esta corrida.");
+    return;
+  }
+
   const props = PropertiesService.getScriptProperties();
+  try {
+    runSync_(props);
+    if (Number(props.getProperty("CONSECUTIVE_ERRORS") || "0") > 0) {
+      props.setProperty("CONSECUTIVE_ERRORS", "0");
+    }
+  } catch (err) {
+    const prev = Number(props.getProperty("CONSECUTIVE_ERRORS") || "0");
+    const next = prev + 1;
+    props.setProperty("CONSECUTIVE_ERRORS", String(next));
+    Logger.log(`Error transitorio (#${next}): ${err && err.message ? err.message : err}`);
+    // Solo falla el activador (y dispara correo de alerta) si falla 3 veces seguidas
+    if (next >= 3) {
+      throw err;
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function runSync_(props) {
   const savedRaw = props.getProperty("PROCESSED_MSG_IDS");
   const processedList = savedRaw ? JSON.parse(savedRaw) : [];
   const processedSet = new Set(processedList);
 
   const startDate = new Date(START_DATE_ISO);
-  const label = getOrCreateLabel_(LABEL_NAME);
+  let label = null;
+  const getLabel = () => {
+    if (!label) label = getOrCreateLabel_(LABEL_NAME);
+    return label;
+  };
   let changed = false;
 
   const markProcessed = (id) => {
@@ -38,20 +69,42 @@ function procesarComprasBBVA() {
     }
   };
 
-  // 1. Recolectar correos recientes de compras rechazadas / no exitosas de BBVA
+  // 1. Buscar primero compras nuevas sin leer cuerpos de correos ya procesados
+  const query = `from:bbva subject:"Compra Exitosa" newer_than:7d`;
+  const threads = GmailApp.search(query, 0, 15);
+  const newPurchases = [];
+
+  for (const thread of threads) {
+    for (const msg of thread.getMessages()) {
+      const msgId = msg.getId();
+      if (processedSet.has(msgId)) continue;
+      const msgDate = msg.getDate();
+      if (msgDate < startDate) continue;
+      const subject = msg.getSubject() || "";
+      if (!subject.toLowerCase().includes("compra exitosa")) continue;
+      newPurchases.push({ thread, msg, msgId, msgDate, subject });
+    }
+  }
+
+  // 2. Recolectar correos recientes de compras rechazadas / no exitosas de BBVA
+  //    Si no hay compras nuevas, ignoramos por completo los rechazos ya procesados sin leer su cuerpo.
   const rejQuery = `from:bbva ("no fue exitosa" OR "no se te debitó" OR "rechazada" OR "declinada" OR "reversada") newer_than:7d`;
-  const rejThreads = GmailApp.search(rejQuery, 0, 20);
+  const rejThreads = GmailApp.search(rejQuery, 0, 15);
   const rejections = [];
 
   for (const thread of rejThreads) {
     for (const msg of thread.getMessages()) {
+      const msgId = msg.getId();
+      const alreadyProcessed = processedSet.has(msgId);
+      if (alreadyProcessed && newPurchases.length === 0) continue;
+
       const msgDate = msg.getDate();
       if (msgDate < startDate) continue;
       const body = extractReadableBody_(msg);
       const parsed = parseBbvaFields_(body, true);
       if (!parsed || !parsed.amount) continue;
       rejections.push({
-        msgId: msg.getId(),
+        msgId,
         msgDate,
         subject: msg.getSubject() || "",
         from: msg.getFrom() || "",
@@ -60,104 +113,93 @@ function procesarComprasBBVA() {
         merchant: parsed.merchant,
         operationDate: parsed.operationDate,
         consumed: false,
-        alreadyProcessed: processedSet.has(msg.getId()),
+        alreadyProcessed,
         thread,
       });
     }
   }
-  Logger.log(`Rechazos BBVA detectados en ventana reciente: ${rejections.length}`);
 
-  // 2. Buscar correos de "Compra Exitosa" de BBVA
-  const query = `from:bbva subject:"Compra Exitosa" newer_than:7d`;
-  const threads = GmailApp.search(query, 0, 20);
-  Logger.log(`Hilos encontrados con "${query}": ${threads.length}`);
+  if (newPurchases.length === 0 && rejections.every((r) => r.alreadyProcessed)) {
+    return;
+  }
 
-  for (const thread of threads) {
-    const messages = thread.getMessages();
-    let threadProcessedAny = false;
+  Logger.log(
+    `Compras nuevas: ${newPurchases.length} | Rechazos relevantes: ${rejections.length}`
+  );
 
-    for (const msg of messages) {
-      const msgId = msg.getId();
-      const msgDate = msg.getDate();
-      const subject = msg.getSubject() || "";
-      const from = msg.getFrom() || "";
+  // 3. Procesar compras nuevas
+  const threadsToLabel = new Set();
+  for (const item of newPurchases) {
+    const { thread, msg, msgId, msgDate, subject } = item;
+    const from = msg.getFrom() || "";
+    const body = extractReadableBody_(msg);
+    const parsed = parseBbvaFields_(body, false);
 
-      if (processedSet.has(msgId)) continue;
-      if (msgDate < startDate) {
-        Logger.log(`Omitido (anterior a START_DATE_ISO): ${msgId} (${msgDate})`);
-        continue;
-      }
-      if (!subject.toLowerCase().includes("compra exitosa")) continue;
+    // 3.1. Cruzar 1-a-1 contra rechazos (mismo monto, mismo comercio y fecha cercana ±24h)
+    if (parsed && parsed.amount) {
+      const matchedRej = rejections.find(
+        (r) =>
+          !r.consumed &&
+          r.amount === parsed.amount &&
+          merchantsMatch_(parsed.merchant, r.merchant) &&
+          isCloseInTime_(msgDate, r.msgDate, parsed.operationDate, r.operationDate)
+      );
 
-      const body = extractReadableBody_(msg);
-      const parsed = parseBbvaFields_(body, false);
-
-      // 2.1. Cruzar 1-a-1 contra rechazos (mismo monto, mismo comercio y fecha cercana ±24h)
-      if (parsed && parsed.amount) {
-        const matchedRej = rejections.find(
-          (r) =>
-            !r.consumed &&
-            r.amount === parsed.amount &&
-            merchantsMatch_(parsed.merchant, r.merchant) &&
-            isCloseInTime_(msgDate, r.msgDate, parsed.operationDate, r.operationDate)
+      if (matchedRej) {
+        matchedRej.consumed = true;
+        markProcessed(msgId);
+        markProcessed(matchedRej.msgId);
+        threadsToLabel.add(thread);
+        threadsToLabel.add(matchedRej.thread);
+        Logger.log(
+          `Omitida (cruzada con rechazo BBVA ${matchedRej.msgId}): ${parsed.merchant} $${parsed.amount} (${parsed.operationDate || msgDate})`
         );
-
-        if (matchedRej) {
-          matchedRej.consumed = true;
-          markProcessed(msgId);
-          markProcessed(matchedRej.msgId);
-          threadProcessedAny = true;
-          matchedRej.thread.addLabel(label);
-          Logger.log(
-            `Omitida (cruzada con rechazo BBVA ${matchedRej.msgId}): ${parsed.merchant} $${parsed.amount} (${parsed.operationDate || msgDate})`
-          );
-          continue;
-        }
-      }
-
-      // 2.2. Enviar compra legítima al endpoint de Vercel
-      const emailDate = Utilities.formatDate(msgDate, "America/Bogota", "yyyy-MM-dd");
-      const payload = {
-        source: "BBVA TC",
-        from,
-        subject,
-        body,
-        emailDate,
-        externalId: `gmail_${msgId}`,
-        method: "Tarjeta de Crédito",
-      };
-
-      try {
-        const res = UrlFetchApp.fetch(WEBHOOK_URL, {
-          method: "post",
-          contentType: "application/json",
-          headers: {
-            "x-app-password": APP_PASSWORD,
-          },
-          payload: JSON.stringify(payload),
-          muteHttpExceptions: true,
-        });
-
-        const code = res.getResponseCode();
-        const text = res.getContentText();
-        if (code >= 200 && code < 300) {
-          markProcessed(msgId);
-          threadProcessedAny = true;
-          Logger.log(`Registrado OK correo ${msgId} (${msgDate}): ${text}`);
-        } else {
-          Logger.log(`Error HTTP ${code} en correo ${msgId}: ${text}`);
-        }
-      } catch (e) {
-        Logger.log(`Excepción enviando correo ${msgId}: ${e}`);
+        continue;
       }
     }
 
-    if (threadProcessedAny) {
-      thread.addLabel(label);
+    // 3.2. Enviar compra legítima al endpoint de Vercel
+    const emailDate = Utilities.formatDate(msgDate, "America/Bogota", "yyyy-MM-dd");
+    const payload = {
+      source: "BBVA TC",
+      from,
+      subject,
+      body,
+      emailDate,
+      externalId: `gmail_${msgId}`,
+      method: "Tarjeta de Crédito",
+    };
+
+    try {
+      const res = UrlFetchApp.fetch(WEBHOOK_URL, {
+        method: "post",
+        contentType: "application/json",
+        headers: {
+          "x-app-password": APP_PASSWORD,
+        },
+        payload: JSON.stringify(payload),
+        muteHttpExceptions: true,
+      });
+
+      const code = res.getResponseCode();
+      const text = res.getContentText();
+      if (code >= 200 && code < 300) {
+        markProcessed(msgId);
+        threadsToLabel.add(thread);
+        Logger.log(`Registrado OK correo ${msgId} (${msgDate}): ${text}`);
+      } else {
+        Logger.log(`Error HTTP ${code} en correo ${msgId}: ${text}`);
+      }
+    } catch (e) {
+      Logger.log(`Excepción enviando correo ${msgId}: ${e}`);
     }
   }
 
-  // 3. Si llegó un rechazo nuevo cuya compra ya se había registrado en una ejecución anterior,
+  for (const t of threadsToLabel) {
+    t.addLabel(getLabel());
+  }
+
+  // 4. Si llegó un rechazo nuevo cuya compra ya se había registrado en una ejecución anterior,
   // avisar al servidor para eliminar automáticamente esa fila de Google Sheets y notificar en Telegram.
   for (const rej of rejections) {
     if (rej.consumed || rej.alreadyProcessed) continue;
@@ -185,7 +227,7 @@ function procesarComprasBBVA() {
       const text = res.getContentText();
       if (code >= 200 && code < 300) {
         markProcessed(rej.msgId);
-        rej.thread.addLabel(label);
+        rej.thread.addLabel(getLabel());
         Logger.log(`Rechazo procesado ${rej.msgId} ($${rej.amount} ${rej.merchant}): ${text}`);
       } else {
         Logger.log(`Error HTTP ${code} procesando rechazo ${rej.msgId}: ${text}`);
